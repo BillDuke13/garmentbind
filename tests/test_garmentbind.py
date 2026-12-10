@@ -120,6 +120,10 @@ def test_validate_rejects_line_breaks_in_text(data: Path) -> None:
     (data / "products.jsonl").write_text(gb.dump_jsonl(products), encoding="utf-8")
     assert gb.read_jsonl(data / "products.jsonl")[0]["description"]["en"].count("\u2028") == 1
     assert gb.main(["--data", str(data), "validate"]) == 1
+    for text in ("red satin slip dress\n", "red satin slip dress\r\n", "\nred satin slip dress"):
+        products[0]["description"]["en"] = text
+        errors = gb.check_products(products)
+        assert any("line break" in e for e in errors), (text, errors)
 
 
 def test_validate_compares_values_as_json(data: Path) -> None:

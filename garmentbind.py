@@ -197,7 +197,7 @@ def check_products(products: list[dict]) -> list[str]:
                 errors.append(f"{where}: {key} must have exactly the keys {list(names)}")
             elif not all(isinstance(v, str) and v.strip() for v in value.values()):
                 errors.append(f"{where}: {key} has an empty or non-string value")
-            elif any(len(v.splitlines()) != 1 for v in value.values()):
+            elif any(v.splitlines() != [v] for v in value.values()):
                 errors.append(f"{where}: {key} has a value with a line break")
     ids = [str(p.get("product_id", "")) for p in products]
     if ids != sorted(ids):
