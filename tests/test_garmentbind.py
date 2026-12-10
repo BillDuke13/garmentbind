@@ -98,6 +98,18 @@ def test_validate_reports_malformed_rows_without_crashing(data: Path) -> None:
     assert gb.main(["--data", str(data), "validate"]) == 1
     (data / "products.jsonl").write_text("{not json\n", encoding="utf-8")
     assert gb.main(["--data", str(data), "validate"]) == 1
+    products[0]["prompts"] = {v: "x" for v in gb.VIEWS}
+    products[0]["product_id"] = ["p0001"]
+    (data / "products.jsonl").write_text(gb.dump_jsonl(products), encoding="utf-8")
+    assert gb.main(["--data", str(data), "validate"]) == 1
+
+
+def test_validate_compares_values_as_json(data: Path) -> None:
+    path = data / "images" / "metadata.jsonl"
+    rows = gb.read_jsonl(path)
+    rows[0]["azimuth_deg"] = False
+    path.write_text(gb.dump_jsonl(rows), encoding="utf-8")
+    assert gb.main(["--data", str(data), "validate"]) == 1
 
 
 def test_validate_rejects_extra_metadata_keys_and_orphans(data: Path) -> None:
@@ -107,7 +119,9 @@ def test_validate_rejects_extra_metadata_keys_and_orphans(data: Path) -> None:
     path.write_text(gb.dump_jsonl(rows), encoding="utf-8")
     assert gb.main(["--data", str(data), "validate"]) == 1
     gb.main(["--data", str(data), "build"])
-    (data / "images" / "p0001" / "extra.png").write_bytes(b"x")
+    (data / ".DS_Store").write_bytes(b"x")
+    assert gb.main(["--data", str(data), "validate", "--images"]) == 0
+    (data / "notes.txt").write_text("x", encoding="utf-8")
     assert gb.main(["--data", str(data), "validate", "--images"]) == 1
 
 
@@ -150,6 +164,7 @@ def test_export_t2i_copies_originals_with_captions(data: Path, tmp_path: Path) -
     assert text.startswith("gbnd, black sheer stockings, front view")
     original = data / "images" / "p0002" / "front.jpg"
     assert (out / "p0002_front.jpg").read_bytes() == original.read_bytes()
+    assert out.stat().st_mode & 0o077, "export folder must not be private to the owner"
     assert gb.main(["--data", str(data), "export", "t2i", str(out)]) == 1  # not empty
 
 
@@ -166,6 +181,8 @@ def test_export_t2i_uses_the_language_separator(data: Path, tmp_path: Path) -> N
 
 def test_export_refuses_bad_targets_and_stale_data(data: Path, tmp_path: Path) -> None:
     assert gb.main(["--data", str(data), "export", "t2i", str(data / "out")]) == 1
+    trigger = ["--trigger", "a、b"]
+    assert gb.main(["--data", str(data), "export", "t2i", str(tmp_path / "x"), *trigger]) == 1
     (data / "images" / "p0002" / "side.jpg").unlink()
     out = tmp_path / "partial"
     assert gb.main(["--data", str(data), "export", "t2i", str(out)]) == 1

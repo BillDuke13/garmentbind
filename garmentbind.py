@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -74,6 +75,7 @@ PRIVATE_PATH = re.compile(
 )
 ALLOW_PRAGMA = "privacy: allow"  # skips one line of a tracked .py file in the privacy scan
 IMAGE_SUFFIX = ".jpg"
+DATA_FILES = {"README.md", "LICENSE", "products.jsonl", "images/metadata.jsonl"}
 
 
 class DataError(Exception):
@@ -179,7 +181,8 @@ def check_products(products: list[dict]) -> list[str]:
         pid = p["product_id"]
         if not isinstance(pid, str) or not PRODUCT_ID.match(pid) or pid in seen:
             errors.append(f"{where}: bad or duplicate product_id {pid!r}")
-        seen.add(pid)
+        else:
+            seen.add(pid)
         for key, allowed in (
             ("role", ROLES),
             ("display", DISPLAYS),
@@ -199,6 +202,11 @@ def check_products(products: list[dict]) -> list[str]:
     return errors
 
 
+def same(a: object, b: object) -> bool:
+    """Compare as JSON, so that false != 0 and 64.0 != 64."""
+    return json.dumps(a) == json.dumps(b)
+
+
 def check_metadata(data: Path, products: list[dict], with_images: bool) -> tuple[list, list]:
     """Return (errors, warnings) for images/metadata.jsonl and, optionally, the image files."""
     rows = read_jsonl(data / "images" / "metadata.jsonl")
@@ -210,7 +218,7 @@ def check_metadata(data: Path, products: list[dict], with_images: bool) -> tuple
         name = want["file_name"]
         if set(row) != set(want) | set(IMAGE_KEYS):
             errors.append(f"metadata.jsonl {name}: unexpected or missing keys: run build")
-        elif any(row[k] != v for k, v in want.items()):
+        elif any(same(row[k], v) is False for k, v in want.items()):
             errors.append(f"metadata.jsonl {name}: differs from products.jsonl: run build")
         image = data / "images" / name
         if not image.is_file():
@@ -224,27 +232,32 @@ def check_metadata(data: Path, products: list[dict], with_images: bool) -> tuple
         except OSError as exc:
             errors.append(f"{name}: cannot decode: {exc}")
             continue
-        if any(row.get(k) != v for k, v in image_info(image).items()):
+        if any(same(row.get(k), v) is False for k, v in image_info(image).items()):
             errors.append(f"{name}: width, height, or sha256 differs from the file")
         if not has_c2pa(image.read_bytes()):
             warnings.append(f"{name}: no C2PA manifest")
     if with_images:
-        listed = {row.get("file_name") for row in rows} | {"metadata.jsonl"}
-        for path in sorted((data / "images").rglob("*")):
-            rel = path.relative_to(data / "images").as_posix()
-            if path.is_file() and rel not in listed:
-                errors.append(f"images/{rel}: file is not listed in metadata.jsonl")
+        listed = {f"images/{w['file_name']}" for w in expected} | DATA_FILES
+        for path in sorted(data.rglob("*")):
+            rel = path.relative_to(data).as_posix()
+            if not path.is_file() or rel in listed:
+                continue
+            if path.name == ".DS_Store":
+                warnings.append(f"{rel}: delete it before an upload")
+            else:
+                errors.append(f"{rel}: file is not part of the dataset")
     return errors, warnings
 
 
-def tracked_files() -> list[Path]:
+def tracked_files() -> list[Path] | None:
+    """Files tracked by git, or None when this is not a git checkout."""
     try:
         out = subprocess.run(
-            ["git", "ls-files"], cwd=ROOT, capture_output=True, text=True, check=True
+            ["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, text=True, check=True
         ).stdout
     except (OSError, subprocess.CalledProcessError):
-        return []
-    return [ROOT / name for name in out.splitlines() if name != "uv.lock"]
+        return None
+    return [ROOT / name for name in out.split("\0") if name and name != "uv.lock"]
 
 
 def display(path: Path, data: Path) -> str:
@@ -255,22 +268,37 @@ def display(path: Path, data: Path) -> str:
     return path.name
 
 
-def check_privacy(data: Path, denylist: str | None) -> list[str]:
+def strings(value: object) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list):
+        return [s for item in value for s in strings(item)]
+    return []
+
+
+def check_privacy(data: Path, denylist: str | None) -> tuple[list, list]:
     terms = []
     if denylist:
         lines = Path(denylist).read_text(encoding="utf-8").splitlines()
         terms = [t.strip().lower() for t in lines if t.strip() and not t.strip().startswith("#")]
     data_files = [data / "README.md", data / "products.jsonl", data / "images" / "metadata.jsonl"]
+    tracked = tracked_files()
+    warnings = [] if tracked is not None else ["not a git checkout: tracked files were not scanned"]
     errors = []
-    for path in sorted({f for f in tracked_files() + data_files if f.is_file()}):
+    for path in sorted({f for f in (tracked or []) + data_files if f.is_file()}):
         pragma_ok = path.suffix == ".py" and path.is_relative_to(ROOT) and data not in path.parents
         for n, line in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
             if pragma_ok and ALLOW_PRAGMA in line:
                 continue
-            low = line.lower()
-            if PRIVATE_PATH.search(line) or any(t in low for t in terms):
+            texts = [line]
+            if path.suffix == ".jsonl" and line.strip():
+                with contextlib.suppress(json.JSONDecodeError):
+                    texts += strings(json.loads(line))
+            if any(PRIVATE_PATH.search(t) or any(w in t.lower() for w in terms) for t in texts):
                 errors.append(f"{display(path, data)}:{n}: private path or denylisted term")
-    return errors
+    return errors, warnings
 
 
 def check_load(data: Path, products: list[dict]) -> list[str]:
@@ -303,7 +331,10 @@ def cmd_build(args: argparse.Namespace) -> int:
     errors = check_products(products)
     if errors:
         return report(errors, [], "products.jsonl is invalid")
-    text = dump_jsonl(build_rows(args.data, products))
+    try:
+        text = dump_jsonl(build_rows(args.data, products))
+    except OSError as exc:
+        return report([f"cannot read an image: {exc}"], [], "build")
     path = args.data / "images" / "metadata.jsonl"
     if args.check:
         current = path.read_text(encoding="utf-8") if path.is_file() else ""
@@ -333,8 +364,8 @@ def cmd_validate(args: argparse.Namespace) -> int:
     else:
         summary = f"no dataset in {args.data.name}/: checked repository files only"
         warnings.append("dataset files are absent, so the data checks did not run")
-    errors += check_privacy(args.data, args.denylist)
-    return report(errors, warnings, summary)
+    found, warned = check_privacy(args.data, args.denylist)
+    return report(errors + found, warnings + warned, summary)
 
 
 def square_png(src: Path, dst: Path, size: int = 1024) -> None:
@@ -398,17 +429,20 @@ def cmd_export(args: argparse.Namespace) -> int:
         return report([f"{args.out} is inside the dataset folder"], [], "export")
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         return report([f"{args.out} is not an empty folder"], [], "export")
-    if "," in args.trigger or "\n" in args.trigger:
-        return report(["--trigger must not contain commas or line breaks"], [], "export")
+    if any(c in args.trigger for c in ",\r\n、，"):
+        return report(["--trigger must not contain separators or line breaks"], [], "export")
     products = read_jsonl(args.data / "products.jsonl")
     errors = check_products(products)
     if not errors:
-        errors, _ = check_metadata(args.data, products, with_images=False)
+        errors, _ = check_metadata(args.data, products, with_images=True)
     if errors:
         return report(errors, [], "export stopped before writing; fix the dataset first")
     rows = read_jsonl(args.data / "images" / "metadata.jsonl")
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=f".{out.name}-", dir=out.parent))
+    umask = os.umask(0)
+    os.umask(umask)
+    tmp.chmod(out.stat().st_mode & 0o7777 if out.exists() else 0o777 & ~umask)
     try:
         count = write_export(args, rows, tmp)
         if out.exists():

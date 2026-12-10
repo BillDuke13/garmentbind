@@ -52,7 +52,7 @@ Options:
 - `--lang en|ja|zh` selects the caption language for `t2i`.
 - `--trigger WORD` prepends a trigger word to every caption.
 - For kohya-ss sd-scripts, set `caption_extension = ".txt"` in the dataset config.
-- Paths in `pairs.jsonl` are relative to the export folder.
+- Paths in `pairs.jsonl` are relative to the export folder. Start the trainer from that folder, or prefix the paths.
 - `--square-png` pads every image onto a white canvas and resizes it to a 1024×1024 PNG. Use it when a trainer needs square images or matching control and target sizes. The PNG copies drop the C2PA manifest, so keep them as local training copies.
 
 Without `--square-png`, exports copy the original JPEG bytes, so the C2PA manifest stays intact. Export folders are local training copies: do not publish them. `export` refuses a folder inside `data/` and stops before writing when the dataset fails its checks.
