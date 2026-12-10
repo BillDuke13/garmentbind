@@ -101,7 +101,8 @@ def test_validate_catches_stale_metadata(data: Path) -> None:
 
 def test_validate_catches_private_path_and_denylist(data: Path, tmp_path: Path) -> None:
     products = gb.read_jsonl(data / "products.jsonl")
-    products[1]["prompts"]["detail"] = "Use /Users/someone/photo.jpg as the source."
+    private = "Use /Users/someone/photo.jpg as the source."  # privacy: allow
+    products[1]["prompts"]["detail"] = private
     (data / "products.jsonl").write_text(gb.dump_jsonl(products), encoding="utf-8")
     gb.main(["--data", str(data), "build"])
     assert gb.main(["--data", str(data), "validate"]) == 1

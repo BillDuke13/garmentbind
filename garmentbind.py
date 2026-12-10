@@ -65,8 +65,9 @@ DISPLAY_PHRASES = {
 SEPARATORS = {"en": ", ", "ja": "、", "zh": "，"}
 PRODUCT_KEYS = {"product_id", "role", "display", "garment_type", "description", "prompts"}
 PRODUCT_ID = re.compile(r"^p\d{4}$")
-PRIVATE_PATH = re.compile(r"/Users/[^/\s]+|/home/[^/\s]+|[A-Za-z]:\\Users\\")
+PRIVATE_PATH = re.compile(r"/Users/[^/\s]+|/home/[^/\s]+|[A-Za-z]:\\Users\\")  # privacy: allow
 IMAGE_SUFFIX = ".jpg"
+ALLOW_PRAGMA = "privacy: allow"  # marks a line that must contain a path pattern
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -94,6 +95,9 @@ def text_row(product: dict, view: str) -> dict:
         "file_name": f"{pid}/{view}{IMAGE_SUFFIX}",
         "product_id": pid,
         "view": view,
+        "role": product["role"],
+        "display": product["display"],
+        "garment_type": product["garment_type"],
         "azimuth_deg": AZIMUTH[view],
         "derived_from": None if view == "front" else "front",
     }
@@ -222,6 +226,14 @@ def scan_files(data: Path) -> list[Path]:
     return sorted({f for f in files if f.is_file()})
 
 
+def display(path: Path, data: Path) -> str:
+    for base, label in ((data, data.name), (ROOT, "")):
+        if path.is_relative_to(base):
+            rel = path.relative_to(base).as_posix()
+            return f"{label}/{rel}" if label else rel
+    return path.name
+
+
 def check_privacy(data: Path, denylist: str | None) -> list[str]:
     terms = []
     if denylist:
@@ -232,10 +244,10 @@ def check_privacy(data: Path, denylist: str | None) -> list[str]:
         text = path.read_text(encoding="utf-8", errors="ignore")
         for n, line in enumerate(text.splitlines(), 1):
             low = line.lower()
+            if ALLOW_PRAGMA in line:
+                continue
             if PRIVATE_PATH.search(line) or any(t in low for t in terms):
-                errors.append(
-                    f"{path.relative_to(path.anchor)}:{n}: private path or denylisted term"
-                )
+                errors.append(f"{display(path, data)}:{n}: private path or denylisted term")
     return errors
 
 
@@ -243,7 +255,7 @@ def check_load(data: Path, products: list[dict]) -> list[str]:
     from datasets import load_dataset  # optional dependency group "load"
 
     images = load_dataset(str(data), "images", split="train")
-    table = load_dataset(str(data), "products", split="train")
+    table = load_dataset("json", data_files=str(data / "products.jsonl"), split="train")
     errors = []
     if len(images) != len(products) * len(VIEWS):
         errors.append(f"load_dataset images: {len(images)} rows")
@@ -351,7 +363,7 @@ def parser() -> argparse.ArgumentParser:
     b.set_defaults(func=cmd_build)
     v = sub.add_parser("validate", help="check schema, metadata, images, and privacy")
     v.add_argument("--images", action="store_true", help="also decode and hash every image")
-    v.add_argument("--load", action="store_true", help="also load both configs with datasets")
+    v.add_argument("--load", action="store_true", help="also load the dataset with datasets")
     v.add_argument("--denylist", default=os.environ.get("GARMENTBIND_DENYLIST"))
     v.set_defaults(func=cmd_validate)
     e = sub.add_parser("export", help="write a trainer folder")
