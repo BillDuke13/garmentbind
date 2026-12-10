@@ -135,8 +135,8 @@ def test_validate_rejects_loose_product_ids(data: Path) -> None:
     products = gb.read_jsonl(data / "products.jsonl")
     for bad in ("p0001\n", "p\uff10\uff10\uff10\uff11"):
         products[0]["product_id"] = bad
-        (data / "products.jsonl").write_text(gb.dump_jsonl(products), encoding="utf-8")
-        assert gb.main(["--data", str(data), "validate"]) == 1
+        errors = gb.check_products(products)
+        assert any("bad or duplicate product_id" in e for e in errors), (bad, errors)
 
 
 def test_validate_catches_stale_metadata(data: Path) -> None:
