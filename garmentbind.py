@@ -67,7 +67,7 @@ DISPLAY_PHRASES = {
 SEPARATORS = {"en": ", ", "ja": "、", "zh": "，"}
 PRODUCT_KEYS = {"product_id", "role", "display", "garment_type", "description", "prompts"}
 IMAGE_KEYS = ("width", "height", "sha256")
-PRODUCT_ID = re.compile(r"^p\d{4}$")
+PRODUCT_ID = re.compile(r"p[0-9]{4}")
 # Absolute local paths that must never reach public files.
 PRIVATE_PATH = re.compile(
     r"/Users/[^/\s]+|/home/[^/\s]+|[A-Za-z]:\\Users\\"  # privacy: allow
@@ -75,7 +75,8 @@ PRIVATE_PATH = re.compile(
 )
 ALLOW_PRAGMA = "privacy: allow"  # skips one line of a tracked .py file in the privacy scan
 IMAGE_SUFFIX = ".jpg"
-DATA_FILES = {"README.md", "LICENSE", "products.jsonl", "images/metadata.jsonl"}
+DATA_FILES = {".gitattributes", "README.md", "LICENSE", "products.jsonl", "images/metadata.jsonl"}
+SKIPPED_DIRS = (".git", ".cache")  # git internals and the huggingface_hub local cache
 
 
 class DataError(Exception):
@@ -179,7 +180,7 @@ def check_products(products: list[dict]) -> list[str]:
             errors.append(f"{where}: keys {sorted(p)} != {sorted(PRODUCT_KEYS)}")
             continue
         pid = p["product_id"]
-        if not isinstance(pid, str) or not PRODUCT_ID.match(pid) or pid in seen:
+        if not isinstance(pid, str) or not PRODUCT_ID.fullmatch(pid) or pid in seen:
             errors.append(f"{where}: bad or duplicate product_id {pid!r}")
         else:
             seen.add(pid)
@@ -240,7 +241,7 @@ def check_metadata(data: Path, products: list[dict], with_images: bool) -> tuple
         listed = {f"images/{w['file_name']}" for w in expected} | DATA_FILES
         for path in sorted(data.rglob("*")):
             rel = path.relative_to(data).as_posix()
-            if not path.is_file() or rel in listed:
+            if not path.is_file() or rel in listed or rel.split("/")[0] in SKIPPED_DIRS:
                 continue
             if path.name == ".DS_Store":
                 warnings.append(f"{rel}: delete it before an upload")
@@ -281,7 +282,7 @@ def strings(value: object) -> list[str]:
 def check_privacy(data: Path, denylist: str | None) -> tuple[list, list]:
     terms = []
     if denylist:
-        lines = Path(denylist).read_text(encoding="utf-8").splitlines()
+        lines = Path(denylist).read_text(encoding="utf-8-sig").splitlines()
         terms = [t.strip().lower() for t in lines if t.strip() and not t.strip().startswith("#")]
     data_files = [data / "README.md", data / "products.jsonl", data / "images" / "metadata.jsonl"]
     tracked = tracked_files()

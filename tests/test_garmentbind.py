@@ -1,6 +1,7 @@
 """Tests for garmentbind.py with generated fixture images."""
 
 import io
+import os
 from pathlib import Path
 
 import pytest
@@ -121,8 +122,21 @@ def test_validate_rejects_extra_metadata_keys_and_orphans(data: Path) -> None:
     gb.main(["--data", str(data), "build"])
     (data / ".DS_Store").write_bytes(b"x")
     assert gb.main(["--data", str(data), "validate", "--images"]) == 0
+    (data / ".gitattributes").write_text("*.jpg filter=lfs\n", encoding="utf-8")
+    cache = data / ".cache" / "huggingface"
+    cache.mkdir(parents=True)
+    (cache / ".gitignore").write_text("*\n", encoding="utf-8")
+    assert gb.main(["--data", str(data), "validate", "--images"]) == 0
     (data / "notes.txt").write_text("x", encoding="utf-8")
     assert gb.main(["--data", str(data), "validate", "--images"]) == 1
+
+
+def test_validate_rejects_loose_product_ids(data: Path) -> None:
+    products = gb.read_jsonl(data / "products.jsonl")
+    for bad in ("p0001\n", "p\uff10\uff10\uff10\uff11"):
+        products[0]["product_id"] = bad
+        (data / "products.jsonl").write_text(gb.dump_jsonl(products), encoding="utf-8")
+        assert gb.main(["--data", str(data), "validate"]) == 1
 
 
 def test_validate_catches_stale_metadata(data: Path) -> None:
@@ -145,7 +159,7 @@ def test_validate_catches_private_path_and_denylist(data: Path, tmp_path: Path) 
     gb.main(["--data", str(data), "build"])
     assert gb.main(["--data", str(data), "validate"]) == 0
     denylist = tmp_path / "denylist.txt"
-    denylist.write_text("# private terms\nexampleshop\n", encoding="utf-8")
+    denylist.write_text("exampleshop\n# private terms\n", encoding="utf-8-sig")
     assert gb.main(["--data", str(data), "validate", "--denylist", str(denylist)]) == 1
 
 
@@ -158,13 +172,17 @@ def test_validate_rejects_bad_product_fields(data: Path) -> None:
 
 def test_export_t2i_copies_originals_with_captions(data: Path, tmp_path: Path) -> None:
     out = tmp_path / "t2i"
-    assert gb.main(["--data", str(data), "export", "t2i", str(out), "--trigger", "gbnd"]) == 0
+    previous = os.umask(0o022)
+    try:
+        assert gb.main(["--data", str(data), "export", "t2i", str(out), "--trigger", "gbnd"]) == 0
+    finally:
+        os.umask(previous)
     assert len(list(out.glob("*.jpg"))) == len(list(out.glob("*.txt"))) == 10
     text = (out / "p0002_front.txt").read_text(encoding="utf-8")
     assert text.startswith("gbnd, black sheer stockings, front view")
     original = data / "images" / "p0002" / "front.jpg"
     assert (out / "p0002_front.jpg").read_bytes() == original.read_bytes()
-    assert out.stat().st_mode & 0o077, "export folder must not be private to the owner"
+    assert out.stat().st_mode & 0o777 == 0o755
     assert gb.main(["--data", str(data), "export", "t2i", str(out)]) == 1  # not empty
 
 
