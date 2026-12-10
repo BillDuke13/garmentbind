@@ -8,6 +8,7 @@ __pycache__/
 # Secrets
 .env
 .env.*
+.envrc
 
 # Dataset files live on the Hugging Face Hub, not in git.
 # Only the dataset card and the data license are tracked.

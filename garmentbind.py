@@ -87,7 +87,7 @@ def read_jsonl(path: Path) -> list[dict]:
     if not path.is_file():
         raise DataError(f"{path.name} is missing")
     rows = []
-    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for n, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
         if not line.strip():
             continue
         try:
@@ -197,6 +197,8 @@ def check_products(products: list[dict]) -> list[str]:
                 errors.append(f"{where}: {key} must have exactly the keys {list(names)}")
             elif not all(isinstance(v, str) and v.strip() for v in value.values()):
                 errors.append(f"{where}: {key} has an empty or non-string value")
+            elif any(len(v.splitlines()) != 1 for v in value.values()):
+                errors.append(f"{where}: {key} has a value with a line break")
     ids = [str(p.get("product_id", "")) for p in products]
     if ids != sorted(ids):
         errors.append("products.jsonl: rows are not sorted by product_id")
@@ -352,7 +354,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
     errors, warnings = [], []
     if not args.denylist:
         warnings.append("GARMENTBIND_DENYLIST is not set: the private denylist was not checked")
-    if (args.data / "products.jsonl").is_file():
+    if (args.data / "products.jsonl").is_file() or (args.data / "images").exists():
         products = read_jsonl(args.data / "products.jsonl")
         errors += check_products(products)
         summary = f"{len(products)} products, {len(products) * len(VIEWS)} images"

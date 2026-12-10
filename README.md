@@ -59,7 +59,7 @@ Without `--square-png`, exports copy the original JPEG bytes, so the C2PA manife
 
 ## How the images were made
 
-Every image was generated with Grok Imagine. The front view is an image edit of a product photo that removes the person and the background. The other four views are edits of the generated front view. The files are the unmodified generator outputs and keep their C2PA manifests, with one documented exception in the dataset card. The product photos are not part of the dataset. Created with Grok.
+Every image was generated with Grok Imagine. In general, the front view is an image edit of a product photo that removes the person and the background, the other four views are edits of the generated front view, and the files are the unmodified generator outputs with their C2PA manifests. The dataset card documents the exceptions. The product photos are not part of the dataset. Created with Grok.
 
 ## Development
 

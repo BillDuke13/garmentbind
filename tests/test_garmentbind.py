@@ -47,6 +47,13 @@ def signed_jpeg(size: tuple[int, int]) -> bytes:
     return raw[:2] + segment + raw[2:]
 
 
+@pytest.fixture(autouse=True)
+def isolated_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the maintainer's private denylist and the repository files out of the tests."""
+    monkeypatch.delenv("GARMENTBIND_DENYLIST", raising=False)
+    monkeypatch.setattr(gb, "tracked_files", lambda: [])
+
+
 @pytest.fixture
 def data(tmp_path: Path) -> Path:
     root = tmp_path / "data"
@@ -99,9 +106,19 @@ def test_validate_reports_malformed_rows_without_crashing(data: Path) -> None:
     assert gb.main(["--data", str(data), "validate"]) == 1
     (data / "products.jsonl").write_text("{not json\n", encoding="utf-8")
     assert gb.main(["--data", str(data), "validate"]) == 1
+    (data / "products.jsonl").unlink()
+    assert gb.main(["--data", str(data), "validate"]) == 1  # images without products
     products[0]["prompts"] = {v: "x" for v in gb.VIEWS}
     products[0]["product_id"] = ["p0001"]
     (data / "products.jsonl").write_text(gb.dump_jsonl(products), encoding="utf-8")
+    assert gb.main(["--data", str(data), "validate"]) == 1
+
+
+def test_validate_rejects_line_breaks_in_text(data: Path) -> None:
+    products = gb.read_jsonl(data / "products.jsonl")
+    products[0]["description"]["en"] = "red satin\u2028slip dress"
+    (data / "products.jsonl").write_text(gb.dump_jsonl(products), encoding="utf-8")
+    assert gb.read_jsonl(data / "products.jsonl")[0]["description"]["en"].count("\u2028") == 1
     assert gb.main(["--data", str(data), "validate"]) == 1
 
 
