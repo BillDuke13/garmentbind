@@ -1,7 +1,6 @@
 """Tests for garmentbind.py with generated fixture images."""
 
 import io
-import json
 from pathlib import Path
 
 import pytest
@@ -83,11 +82,32 @@ def test_validate_catches_changed_image(data: Path) -> None:
     assert gb.main(["--data", str(data), "validate", "--images"]) == 1
 
 
-def test_validate_catches_missing_c2pa(data: Path) -> None:
+def test_validate_warns_on_missing_c2pa(data: Path, capsys: pytest.CaptureFixture) -> None:
     buf = io.BytesIO()
     Image.new("RGB", (64, 64), "white").save(buf, "JPEG")
     (data / "images" / "p0001" / "front.jpg").write_bytes(buf.getvalue())
     gb.main(["--data", str(data), "build"])
+    assert gb.main(["--data", str(data), "validate", "--images"]) == 0
+    assert "p0001/front.jpg: no C2PA manifest" in capsys.readouterr().err
+
+
+def test_validate_reports_malformed_rows_without_crashing(data: Path) -> None:
+    products = gb.read_jsonl(data / "products.jsonl")
+    del products[0]["prompts"]
+    (data / "products.jsonl").write_text(gb.dump_jsonl(products), encoding="utf-8")
+    assert gb.main(["--data", str(data), "validate"]) == 1
+    (data / "products.jsonl").write_text("{not json\n", encoding="utf-8")
+    assert gb.main(["--data", str(data), "validate"]) == 1
+
+
+def test_validate_rejects_extra_metadata_keys_and_orphans(data: Path) -> None:
+    path = data / "images" / "metadata.jsonl"
+    rows = gb.read_jsonl(path)
+    rows[0]["source_url"] = "unreviewed"
+    path.write_text(gb.dump_jsonl(rows), encoding="utf-8")
+    assert gb.main(["--data", str(data), "validate"]) == 1
+    gb.main(["--data", str(data), "build"])
+    (data / "images" / "p0001" / "extra.png").write_bytes(b"x")
     assert gb.main(["--data", str(data), "validate", "--images"]) == 1
 
 
@@ -133,6 +153,25 @@ def test_export_t2i_copies_originals_with_captions(data: Path, tmp_path: Path) -
     assert gb.main(["--data", str(data), "export", "t2i", str(out)]) == 1  # not empty
 
 
+def test_export_t2i_uses_the_language_separator(data: Path, tmp_path: Path) -> None:
+    out = tmp_path / "ja"
+    assert (
+        gb.main(
+            ["--data", str(data), "export", "t2i", str(out), "--lang", "ja", "--trigger", " gbnd "]
+        )
+        == 0
+    )
+    assert (out / "p0001_side.txt").read_text(encoding="utf-8").startswith("gbnd、赤いサテン")
+
+
+def test_export_refuses_bad_targets_and_stale_data(data: Path, tmp_path: Path) -> None:
+    assert gb.main(["--data", str(data), "export", "t2i", str(data / "out")]) == 1
+    (data / "images" / "p0002" / "side.jpg").unlink()
+    out = tmp_path / "partial"
+    assert gb.main(["--data", str(data), "export", "t2i", str(out)]) == 1
+    assert not out.exists()
+
+
 def test_export_edit_pairs_front_with_other_views(data: Path, tmp_path: Path) -> None:
     out = tmp_path / "edit"
     assert gb.main(["--data", str(data), "export", "edit", str(out), "--square-png"]) == 0
@@ -145,4 +184,6 @@ def test_export_edit_pairs_front_with_other_views(data: Path, tmp_path: Path) ->
     pairs = gb.read_jsonl(out / "pairs.jsonl")
     assert len(pairs) == 8
     assert pairs[0]["caption"] == "Show the back view of the same dress."
-    assert json.loads(json.dumps(pairs[0]))["control_path"].endswith("control/p0001_back.png")
+    assert pairs[0]["image_path"] == "target/p0001_back.png"
+    assert pairs[0]["control_path"] == "control/p0001_back.png"
+    assert (out / pairs[0]["control_path"]).is_file()
