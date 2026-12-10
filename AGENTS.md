@@ -8,7 +8,7 @@ garmentbind binds women's lingerie products to multi-view reference images and m
 ./verify.sh
 ```
 
-It runs the lockfile check, ruff format and lint, pytest, `garmentbind.py validate --images`, and gitleaks. Run it in a clean worktree at the head commit before a pull request.
+It runs the lockfile check, ruff format and lint, pytest, `garmentbind.py validate --images`, and gitleaks. Run it in a clean worktree at the head commit before a pull request. A clean worktree has no dataset files, so also run `uv run --group load garmentbind.py validate --images --load` with `GARMENTBIND_DENYLIST` set in the main checkout, where the data is.
 
 ## Layout
 

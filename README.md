@@ -22,12 +22,13 @@ Requirements: [uv](https://docs.astral.sh/uv/).
 ```sh
 uv sync
 uv run garmentbind.py validate --images      # schema, metadata, hashes, C2PA, privacy
+uv run --group load garmentbind.py validate --load   # also load the dataset with datasets
 uv run garmentbind.py build                  # after you edit data/products.jsonl
 uv run garmentbind.py export t2i exports/t2i --lang en --trigger gbnd
 uv run garmentbind.py export edit exports/edit
 ```
 
-Place the dataset files in `data/` first (`products.jsonl`, `images/metadata.jsonl`, `images/<product_id>/<view>.jpg`). Without them, `validate` checks the repository files only.
+Place the dataset files in `data/` first (`products.jsonl`, `images/metadata.jsonl`, `images/<product_id>/<view>.jpg`). Without them, `validate` checks the repository files only and prints a warning. Set `GARMENTBIND_DENYLIST` to a file of private terms, one per line, to add them to the privacy scan.
 
 ## Data model
 
@@ -50,13 +51,15 @@ Options:
 
 - `--lang en|ja|zh` selects the caption language for `t2i`.
 - `--trigger WORD` prepends a trigger word to every caption.
-- `--square-png` pads every image onto a white 1024×1024 PNG. Use it when a trainer needs square images or matching control and target sizes. The PNG copies drop the C2PA manifest, so keep them as local training copies.
+- For kohya-ss sd-scripts, set `caption_extension = ".txt"` in the dataset config.
+- Paths in `pairs.jsonl` are relative to the export folder.
+- `--square-png` pads every image onto a white canvas and resizes it to a 1024×1024 PNG. Use it when a trainer needs square images or matching control and target sizes. The PNG copies drop the C2PA manifest, so keep them as local training copies.
 
-Without `--square-png`, exports copy the original JPEG bytes, so the C2PA manifest stays intact.
+Without `--square-png`, exports copy the original JPEG bytes, so the C2PA manifest stays intact. Export folders are local training copies: do not publish them. `export` refuses a folder inside `data/` and stops before writing when the dataset fails its checks.
 
 ## How the images were made
 
-Every image was generated with Grok Imagine. The front view is an image edit of a product photo that removes the person and the background. The other four views are edits of the generated front view. The files are the unmodified generator outputs and keep their C2PA manifests. The product photos are not part of the dataset. Created with Grok.
+Every image was generated with Grok Imagine. The front view is an image edit of a product photo that removes the person and the background. The other four views are edits of the generated front view. The files are the unmodified generator outputs and keep their C2PA manifests, with one documented exception in the dataset card. The product photos are not part of the dataset. Created with Grok.
 
 ## Development
 
