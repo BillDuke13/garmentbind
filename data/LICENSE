@@ -1,0 +1,10 @@
+garmentbind dataset license
+
+Status: not licensed.
+
+The files in this dataset (the images, products.jsonl, and images/metadata.jsonl)
+are not licensed for copying, redistribution, or use in model training yet. A
+license will be published here before the first public release.
+
+The garmentbind tooling (garmentbind.py and the tests) is licensed separately
+under the Apache License 2.0. See the LICENSE file in the GitHub repository.
