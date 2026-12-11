@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -15,6 +16,8 @@ import tempfile
 from pathlib import Path
 
 from PIL import Image
+
+from c2pa import has_c2pa
 
 ROOT = Path(__file__).resolve().parent
 VIEWS = ("front", "back", "side", "angle45", "detail")
@@ -74,7 +77,7 @@ PRIVATE_PATH = re.compile(
     r"|~/|/private/|/var/folders/|/tmp/|/Volumes/|file://"  # privacy: allow
 )
 ALLOW_PRAGMA = "privacy: allow"  # skips one line of a tracked .py file in the privacy scan
-IMAGE_SUFFIX = ".jpg"
+IMAGE_FORMATS = {".jpg": "JPEG", ".png": "PNG"}
 DATA_FILES = {".gitattributes", "README.md", "LICENSE", "products.jsonl", "images/metadata.jsonl"}
 SKIPPED_DIRS = (".git", ".cache")  # git internals and the huggingface_hub local cache
 
@@ -84,16 +87,20 @@ class DataError(Exception):
 
 
 def read_jsonl(path: Path) -> list[dict]:
-    if not path.is_file():
-        raise DataError(f"{path.name} is missing")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise DataError(f"{path.name} is missing") from exc
+    except (OSError, UnicodeError) as exc:
+        raise DataError(f"cannot read {path.name}: {exc}") from exc
     rows = []
-    for n, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
+    for n, line in enumerate(text.split("\n"), 1):
         if not line.strip():
             continue
         try:
             row = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise DataError(f"{path.name} line {n}: invalid JSON: {exc.msg}") from exc
+        except (ValueError, RecursionError) as exc:
+            raise DataError(f"{path.name} line {n}: invalid JSON: {exc}") from exc
         if not isinstance(row, dict):
             raise DataError(f"{path.name} line {n}: not a JSON object")
         rows.append(row)
@@ -113,11 +120,33 @@ def caption(product: dict, view: str, lang: str) -> str:
     return SEPARATORS[lang].join(parts)
 
 
-def text_row(product: dict, view: str) -> dict:
-    """Metadata fields that come from products.jsonl alone."""
+def image_files(images: Path) -> dict[str, Path]:
+    """Index exact names once, even on case-insensitive file systems."""
+    if not images.is_dir():
+        return {}
+    return {
+        f"{folder.name}/{path.name}": path
+        for folder in images.iterdir()
+        if PRODUCT_ID.fullmatch(folder.name) and folder.is_dir()
+        for path in folder.iterdir()
+        if path.suffix in IMAGE_FORMATS and path.is_file()
+    }
+
+
+def view_path(files: dict[str, Path], pid: str, view: str) -> Path:
+    names = [f"{pid}/{view}{suffix}" for suffix in IMAGE_FORMATS]
+    matches = [files[name] for name in names if name in files]
+    if not matches:
+        raise DataError(f"{pid}/{view}: missing image (expected .jpg or .png)")
+    if len(matches) > 1:
+        raise DataError(f"{pid}/{view}: duplicate image (both .jpg and .png)")
+    return matches[0]
+
+
+def text_row(product: dict, view: str, image: Path) -> dict:
     pid = product["product_id"]
     row = {
-        "file_name": f"{pid}/{view}{IMAGE_SUFFIX}",
+        "file_name": f"{pid}/{image.name}",
         "product_id": pid,
         "view": view,
         "role": product["role"],
@@ -131,45 +160,41 @@ def text_row(product: dict, view: str) -> dict:
     return row
 
 
-def image_info(path: Path) -> dict:
-    with Image.open(path) as im:
-        width, height = im.size
+def image_info(path: Path, blob: bytes, *, decode: bool = False) -> dict:
+    try:
+        with Image.open(io.BytesIO(blob)) as im:
+            expected = IMAGE_FORMATS[path.suffix]
+            if im.format != expected:
+                raise DataError(f"expected {expected} for {path.name}, found {im.format}")
+            if decode:
+                im.load()
+            width, height = im.size
+    except (ValueError, SyntaxError) as exc:
+        raise DataError(f"invalid image: {exc}") from exc
     return {
         "width": width,
         "height": height,
-        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "sha256": hashlib.sha256(blob).hexdigest(),
     }
 
 
 def build_rows(data: Path, products: list[dict]) -> list[dict]:
+    files = image_files(data / "images")
     rows = []
     for product in products:
         for view in VIEWS:
-            row = text_row(product, view)
-            row.update(image_info(data / "images" / row["file_name"]))
+            image = view_path(files, product["product_id"], view)
+            row = text_row(product, view, image)
+            try:
+                row.update(image_info(image, image.read_bytes()))
+            except (OSError, DataError) as exc:
+                raise DataError(f"{row['file_name']}: cannot read image: {exc}") from exc
             rows.append(row)
     return rows
 
 
-def has_c2pa(blob: bytes) -> bool:
-    """Return True when a JPEG carries a C2PA manifest in an APP11 (JUMBF) segment."""
-    if blob[:2] != b"\xff\xd8":
-        return False
-    pos = 2
-    while pos + 4 <= len(blob):
-        if blob[pos] != 0xFF:
-            return False
-        marker = blob[pos + 1]
-        if marker == 0xFF:  # fill byte before a marker
-            pos += 1
-            continue
-        if marker == 0xDA:  # start of scan: no more metadata segments
-            return False
-        length = int.from_bytes(blob[pos + 2 : pos + 4], "big")
-        if marker == 0xEB and b"c2pa" in blob[pos + 4 : pos + 2 + length]:
-            return True
-        pos += 2 + length
-    return False
+def has_line_break(text: str) -> bool:
+    return bool(text) and text.splitlines() != [text]
 
 
 def check_products(products: list[dict]) -> list[str]:
@@ -197,7 +222,7 @@ def check_products(products: list[dict]) -> list[str]:
                 errors.append(f"{where}: {key} must have exactly the keys {list(names)}")
             elif not all(isinstance(v, str) and v.strip() for v in value.values()):
                 errors.append(f"{where}: {key} has an empty or non-string value")
-            elif any(v.splitlines() != [v] for v in value.values()):
+            elif any(has_line_break(v) for v in value.values()):
                 errors.append(f"{where}: {key} has a value with a line break")
     ids = [str(p.get("product_id", "")) for p in products]
     if ids != sorted(ids):
@@ -213,34 +238,47 @@ def same(a: object, b: object) -> bool:
 def check_metadata(data: Path, products: list[dict], with_images: bool) -> tuple[list, list]:
     """Return (errors, warnings) for images/metadata.jsonl and, optionally, the image files."""
     rows = read_jsonl(data / "images" / "metadata.jsonl")
-    expected = [text_row(p, v) for p in products for v in VIEWS]
+    expected = [(p, v) for p in products for v in VIEWS]
     if len(rows) != len(expected):
         return [f"metadata.jsonl has {len(rows)} rows, expected {len(expected)}: run build"], []
     errors, warnings = [], []
-    for row, want in zip(rows, expected, strict=True):
+    files = image_files(data / "images")
+    listed = DATA_FILES.copy()
+    for row, (product, view) in zip(rows, expected, strict=True):
+        try:
+            image = view_path(files, product["product_id"], view)
+        except DataError as exc:
+            errors.append(str(exc))
+            continue
+        want = text_row(product, view, image)
         name = want["file_name"]
+        listed.add(f"images/{name}")
         if set(row) != set(want) | set(IMAGE_KEYS):
             errors.append(f"metadata.jsonl {name}: unexpected or missing keys: run build")
-        elif any(same(row[k], v) is False for k, v in want.items()):
+        elif row["file_name"] != name:
+            errors.append(f"metadata.jsonl {name}: incorrect file_name: run build")
+        elif any(not same(row[k], v) for k, v in want.items()):
             errors.append(f"metadata.jsonl {name}: differs from products.jsonl: run build")
-        image = data / "images" / name
-        if not image.is_file():
-            errors.append(f"{name}: missing image")
-            continue
+        else:
+            for key in ("width", "height"):
+                if type(row[key]) is not int or row[key] <= 0:
+                    errors.append(f"metadata.jsonl {name}: {key} must be a positive integer")
+            digest = row["sha256"]
+            if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+                errors.append(f"metadata.jsonl {name}: invalid sha256")
         if not with_images:
             continue
         try:
-            with Image.open(image) as im:
-                im.load()
-        except OSError as exc:
+            blob = image.read_bytes()
+            info = image_info(image, blob, decode=True)
+        except (OSError, DataError) as exc:
             errors.append(f"{name}: cannot decode: {exc}")
             continue
-        if any(same(row.get(k), v) is False for k, v in image_info(image).items()):
+        if any(not same(row.get(k), v) for k, v in info.items()):
             errors.append(f"{name}: width, height, or sha256 differs from the file")
-        if not has_c2pa(image.read_bytes()):
+        if not has_c2pa(blob):
             warnings.append(f"{name}: no C2PA manifest")
     if with_images:
-        listed = {f"images/{w['file_name']}" for w in expected} | DATA_FILES
         for path in sorted(data.rglob("*")):
             rel = path.relative_to(data).as_posix()
             if not path.is_file() or rel in listed or rel.split("/")[0] in SKIPPED_DIRS:
@@ -286,7 +324,7 @@ def check_privacy(data: Path, denylist: str | None) -> tuple[list, list]:
     if denylist:
         lines = Path(denylist).read_text(encoding="utf-8-sig").splitlines()
         terms = [t.strip().lower() for t in lines if t.strip() and not t.strip().startswith("#")]
-    data_files = [data / "README.md", data / "products.jsonl", data / "images" / "metadata.jsonl"]
+    data_files = [data / name for name in DATA_FILES]
     tracked = tracked_files()
     warnings = [] if tracked is not None else ["not a git checkout: tracked files were not scanned"]
     errors = []
@@ -297,7 +335,7 @@ def check_privacy(data: Path, denylist: str | None) -> tuple[list, list]:
                 continue
             texts = [line]
             if path.suffix == ".jsonl" and line.strip():
-                with contextlib.suppress(json.JSONDecodeError):
+                with contextlib.suppress(ValueError, RecursionError):
                     texts += strings(json.loads(line))
             if any(PRIVATE_PATH.search(t) or any(w in t.lower() for w in terms) for t in texts):
                 errors.append(f"{display(path, data)}:{n}: private path or denylisted term")
@@ -334,14 +372,12 @@ def cmd_build(args: argparse.Namespace) -> int:
     errors = check_products(products)
     if errors:
         return report(errors, [], "products.jsonl is invalid")
-    try:
-        text = dump_jsonl(build_rows(args.data, products))
-    except OSError as exc:
-        return report([f"cannot read an image: {exc}"], [], "build")
+    text = dump_jsonl(build_rows(args.data, products))
     path = args.data / "images" / "metadata.jsonl"
     if args.check:
-        current = path.read_text(encoding="utf-8") if path.is_file() else ""
-        if current != text:
+        if not path.is_file():
+            return report([f"{path.name} is missing: run build"], [], "build --check")
+        if path.read_text(encoding="utf-8") != text:
             return report([f"{path.name} is out of date: run build"], [], "build --check")
         print(f"{path.name} is up to date")
         return 0
@@ -373,10 +409,10 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
 def square_png(src: Path, dst: Path, size: int = 1024) -> None:
     with Image.open(src) as im:
-        im = im.convert("RGB")
+        im = im.convert("RGBA")
         side = max(im.size)
         canvas = Image.new("RGB", (side, side), "white")
-        canvas.paste(im, ((side - im.width) // 2, (side - im.height) // 2))
+        canvas.paste(im, ((side - im.width) // 2, (side - im.height) // 2), mask=im)
     if side != size:
         canvas = canvas.resize((size, size), Image.Resampling.LANCZOS)
     canvas.save(dst, "PNG")
@@ -401,6 +437,7 @@ def write_export(args: argparse.Namespace, rows: list[dict], out: Path) -> int:
     images = args.data / "images"
     trigger = args.trigger.strip()
     pairs = []
+    fronts = {r["product_id"]: images / r["file_name"] for r in rows if r["view"] == "front"}
     for row in rows:
         stem = f"{row['product_id']}_{row['view']}"
         if args.kind == "t2i":
@@ -408,7 +445,7 @@ def write_export(args: argparse.Namespace, rows: list[dict], out: Path) -> int:
             text = with_trigger(trigger, row[TEXT_FIELDS[args.lang]], args.lang)
             (out / f"{stem}.txt").write_text(text + "\n", encoding="utf-8")
         elif row["derived_from"]:
-            front = images / row["product_id"] / f"{row['derived_from']}{IMAGE_SUFFIX}"
+            front = fronts[row["product_id"]]
             target = place(images / row["file_name"], out / "target" / stem, args.square_png)
             control = place(front, out / "control" / stem, args.square_png)
             text = with_trigger(trigger, row["edit_prompt"], "en")
@@ -432,7 +469,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         return report([f"{args.out} is inside the dataset folder"], [], "export")
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         return report([f"{args.out} is not an empty folder"], [], "export")
-    if any(c in args.trigger for c in ",\r\n、，"):
+    if has_line_break(args.trigger) or any(c in args.trigger for c in ",、，"):
         return report(["--trigger must not contain separators or line breaks"], [], "export")
     products = read_jsonl(args.data / "products.jsonl")
     errors = check_products(products)
@@ -445,8 +482,8 @@ def cmd_export(args: argparse.Namespace) -> int:
     tmp = Path(tempfile.mkdtemp(prefix=f".{out.name}-", dir=out.parent))
     umask = os.umask(0)
     os.umask(umask)
-    tmp.chmod(out.stat().st_mode & 0o7777 if out.exists() else 0o777 & ~umask)
     try:
+        tmp.chmod(out.stat().st_mode & 0o7777 if out.exists() else 0o777 & ~umask)
         count = write_export(args, rows, tmp)
         if out.exists():
             out.rmdir()
@@ -503,6 +540,8 @@ def main(argv: list[str] | None = None) -> int:
         return args.func(args)
     except DataError as exc:
         return report([str(exc)], [], "cannot read the dataset")
+    except (OSError, UnicodeError, Image.DecompressionBombError) as exc:
+        return report([str(exc)], [], args.command)
 
 
 if __name__ == "__main__":

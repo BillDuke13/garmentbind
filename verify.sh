@@ -9,7 +9,9 @@ uv run ruff check .
 uv run pytest -q
 uv run garmentbind.py validate --images
 if git rev-parse --verify --quiet upstream/main >/dev/null; then
-  gitleaks git --no-banner --log-opts="upstream/main..HEAD" .
+  log_opts="upstream/main..HEAD"
 else
-  gitleaks git --no-banner .
+  # Custom log options replace the Gitleaks defaults.
+  log_opts="--full-history --all --diff-filter=tuxdb"
 fi
+gitleaks git --no-banner --log-opts="--diff-merges=first-parent $log_opts" .

@@ -28,7 +28,9 @@ uv run garmentbind.py export t2i exports/t2i --lang en --trigger gbnd
 uv run garmentbind.py export edit exports/edit
 ```
 
-Place the dataset files in `data/` first (`products.jsonl`, `images/metadata.jsonl`, `images/<product_id>/<view>.jpg`). Without them, `validate` checks the repository files only and prints a warning. Set `GARMENTBIND_DENYLIST` to a file of private terms, one per line, to add them to the privacy scan.
+Place `products.jsonl`, `images/metadata.jsonl`, and the product folders in `data/`. Each view needs exactly one original file at `images/<product_id>/<view>.jpg` or `images/<product_id>/<view>.png`. Use lowercase names. The extension must match the encoding.
+
+Without dataset files, `validate` checks the repository files only and prints a warning. Set `GARMENTBIND_DENYLIST` to a file of private terms, one per line. The scan includes the dataset card, license, `.gitattributes`, and both JSONL files, including when you select an external folder with `--data`.
 
 ## Data model
 
@@ -38,28 +40,34 @@ Place the dataset files in `data/` first (`products.jsonl`, `images/metadata.jso
 red satin slip dress, side view, ghost-mannequin product photo on a pure white background
 ```
 
+`build` records the actual path in [ImageFolder](https://huggingface.co/docs/datasets/image_dataset)'s `file_name` field. Run `build --check` to check for a missing or stale metadata file without writing it.
+
+`validate` checks the paths, text, positive integer dimensions, and lowercase SHA-256 format. With `--images`, it also decodes each file, compares its encoding, dimensions, and digest, and flags unlisted files. It warns if it cannot identify a [C2PA manifest store](https://spec.c2pa.org/specifications/specifications/2.5/specs/C2PA_Specification.html) in JPEG APP11 segments or a PNG `caBX` chunk. This structural check does not authenticate the claims or verify signatures.
+
 Captions carry no trigger word. Add one at export time with `--trigger`.
 
 ## Exports
 
 | Command | Output | Use with |
 |---|---|---|
-| `export t2i OUT` | `OUT/<product_id>_<view>.jpg` and a `.txt` caption with the same stem | kohya-ss sd-scripts, ostris ai-toolkit, diffusion-pipe, musubi-tuner, SimpleTuner (`caption_strategy: textfile`); video trainers that accept still images as one-frame samples |
-| `export edit OUT` | `OUT/target/<product_id>_<view>.jpg` with the edit prompt as `.txt`, `OUT/control/<product_id>_<view>.jpg` (the front view under the same name), and `OUT/pairs.jsonl` (`image_path`, `control_path`, `caption`) | ai-toolkit (`folder_path` and `control_path`), musubi-tuner (`image_directory` and `control_directory`, or the JSONL file), SimpleTuner edit datasets, diffusion-pipe FLUX.1 Kontext and Qwen-Image-Edit |
+| `export t2i OUT` | `OUT/<product_id>_<view>.<ext>` and a `.txt` caption with the same stem | kohya-ss sd-scripts, ostris ai-toolkit, diffusion-pipe, musubi-tuner, SimpleTuner (`caption_strategy: textfile`), and video trainers that accept still images as one-frame samples |
+| `export edit OUT` | A target and its `.txt` prompt in `OUT/target/`, the front view with the same stem in `OUT/control/`, and `OUT/pairs.jsonl` (`image_path`, `control_path`, `caption`) | ai-toolkit (`folder_path` and `control_path`), musubi-tuner (`image_directory` and `control_directory`, or the JSONL file), SimpleTuner edit datasets, diffusion-pipe FLUX.1 Kontext and Qwen-Image-Edit |
 
 Options:
 
 - `--lang en|ja|zh` selects the caption language for `t2i`.
-- `--trigger WORD` prepends a trigger word to every caption.
+- `--trigger WORD` prepends a trigger word to every caption. Omit commas, caption separators, and line breaks.
 - For kohya-ss sd-scripts, set `caption_extension = ".txt"` in the dataset config.
-- Paths in `pairs.jsonl` are relative to the export folder. Start the trainer from that folder, or prefix the paths.
+- Paths in `pairs.jsonl` are relative to the export folder. Extensions can differ within a pair, as in `target/p0001_back.png` and `control/p0001_back.jpg`. Start the trainer from the export folder or prefix the paths.
 - `--square-png` pads every image onto a white canvas and resizes it to a 1024×1024 PNG. Use it when a trainer needs square images or matching control and target sizes. The PNG copies drop the C2PA manifest, so keep them as local training copies.
 
-Without `--square-png`, exports copy the original JPEG bytes, so the C2PA manifest stays intact. Export folders are local training copies: do not publish them. `export` refuses a folder inside `data/` and stops before writing when the dataset fails its checks.
+By default, exports copy the original JPEG or PNG bytes and retain the original extension and embedded manifest. Keep exports local. Do not publish them. `export` refuses a folder inside the dataset and stops before writing when the dataset fails its checks.
 
 ## How the images were made
 
-Every image was generated with Grok Imagine. In general, the front view is an image edit of a product photo that removes the person and the background, the other four views are edits of the generated front view, and the files are the unmodified generator outputs with their C2PA manifests. The dataset card documents the exceptions. The product photos are not part of the dataset. Created with Grok.
+The dataset contains 345 original JPEGs from Grok Imagine and 105 original PNGs from OpenAI image generation. All 450 images carry a recognizable C2PA manifest store. Image sizes vary from view to view. Read `width` and `height` in the metadata for the exact dimensions.
+
+Most front views began as edits of product photos. The other four views use the corresponding front view as their reference. The [dataset card](data/README.md#dataset-creation) describes the references, replacement process, and remaining limitations. The dataset excludes the product photos.
 
 ## Development
 
@@ -67,7 +75,7 @@ Every image was generated with Grok Imagine. In general, the front view is an im
 ./verify.sh
 ```
 
-`verify.sh` runs the lockfile check, ruff, pytest, `garmentbind.py validate --images`, and gitleaks. [`AGENTS.md`](AGENTS.md) lists the repository rules.
+Install Git and Gitleaks for the integration tests. `verify.sh` checks the lockfile, runs Ruff, pytest, and `garmentbind.py validate --images`, then scans Git history with Gitleaks. It includes merge diffs against the first parent. Without `upstream/main`, it scans all refs. [`AGENTS.md`](AGENTS.md) lists the repository rules.
 
 ## License
 

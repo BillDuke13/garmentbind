@@ -20,10 +20,10 @@ data/*
 exports/
 
 # Images never enter git
-*.jpg
-*.jpeg
-*.png
-*.webp
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[pP][nN][gG]
+*.[wW][eE][bB][pP]
 
 # OS files
 .DS_Store

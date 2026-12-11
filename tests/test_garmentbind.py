@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from PIL import Image
+from test_c2pa import app11, chunk, store
 
 import garmentbind as gb
 
@@ -38,13 +39,18 @@ PRODUCTS = [
 
 
 def signed_jpeg(size: tuple[int, int]) -> bytes:
-    """A JPEG with a minimal APP11 segment that carries the C2PA JUMBF label."""
+    """Embed a structural fixture without a real signature."""
     buf = io.BytesIO()
     Image.new("RGB", size, "white").save(buf, "JPEG")
     raw = buf.getvalue()
-    payload = b"JP\x00\x01\x00\x00\x00\x01jumbc2pa"
-    segment = b"\xff\xeb" + (len(payload) + 2).to_bytes(2, "big") + payload
-    return raw[:2] + segment + raw[2:]
+    return raw[:2] + app11(store()) + raw[2:]
+
+
+def fixture_png() -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (80, 40), "white").save(buf, "PNG")
+    raw = buf.getvalue()
+    return raw[:33] + chunk(store()) + raw[33:]  # After IHDR
 
 
 @pytest.fixture(autouse=True)
@@ -81,8 +87,9 @@ def test_build_writes_one_row_per_view(data: Path) -> None:
     assert gb.main(["--data", str(data), "build", "--check"]) == 0
 
 
-def test_validate_passes_on_clean_data(data: Path) -> None:
+def test_validate_passes_on_clean_data(data: Path, capsys: pytest.CaptureFixture) -> None:
     assert gb.main(["--data", str(data), "validate", "--images"]) == 0
+    assert "no C2PA manifest" not in capsys.readouterr().err
 
 
 def test_validate_catches_changed_image(data: Path) -> None:
@@ -243,3 +250,210 @@ def test_export_edit_pairs_front_with_other_views(data: Path, tmp_path: Path) ->
     assert pairs[0]["image_path"] == "target/p0001_back.png"
     assert pairs[0]["control_path"] == "control/p0001_back.png"
     assert (out / pairs[0]["control_path"]).is_file()
+
+
+@pytest.mark.parametrize("name", sorted(gb.DATA_FILES))
+def test_privacy_covers_external_public_files(data: Path, tmp_path: Path, name: str) -> None:
+    denylist = tmp_path / "exclude.txt"
+    denylist.write_text("unlistedExample\n", encoding="utf-8")
+    (data / name).write_text('{"value":"UnlistedExample"}\n', encoding="utf-8")
+    errors, _ = gb.check_privacy(data, str(denylist))
+    assert errors == [f"data/{name}:1: private path or denylisted term"]
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("width", 0),
+        ("width", True),
+        ("width", 64.0),
+        ("width", "64"),
+        ("height", -1),
+        ("height", False),
+        ("height", None),
+        ("sha256", 1),
+        ("sha256", "f" * 63),
+        ("sha256", "a" * 65),
+        ("sha256", "A" * 64),
+        ("sha256", "g" * 64),
+        ("sha256", "a" * 64 + "\n"),
+    ],
+)
+def test_default_validate_checks_image_fields(
+    data: Path, key: str, value: object, capsys: pytest.CaptureFixture
+) -> None:
+    path = data / "images" / "metadata.jsonl"
+    rows = gb.read_jsonl(path)
+    rows[0][key] = value
+    path.write_text(gb.dump_jsonl(rows), encoding="utf-8")
+    assert gb.main(["--data", str(data), "validate"]) == 1
+    assert key in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("name", ["products.jsonl", "images/metadata.jsonl"])
+def test_jsonl_failures_include_context(
+    data: Path, name: str, capsys: pytest.CaptureFixture
+) -> None:
+    path = data / name
+    path.write_bytes(b"\xff")
+    with pytest.raises(gb.DataError, match=path.name) as err:
+        gb.read_jsonl(path)
+    assert isinstance(err.value.__cause__, UnicodeDecodeError)
+    assert gb.main(["--data", str(data), "validate"]) == 1
+    assert f"FAIL cannot read {path.name}" in capsys.readouterr().err
+    path.unlink()
+    path.mkdir()
+    with pytest.raises(gb.DataError, match=path.name) as err:
+        gb.read_jsonl(path)
+    assert isinstance(err.value.__cause__, OSError)
+
+
+def test_build_check_requires_a_file_even_if_empty(
+    data: Path, capsys: pytest.CaptureFixture
+) -> None:
+    (data / "products.jsonl").write_bytes(b"")
+    (data / "images" / "metadata.jsonl").unlink()
+    args = ["--data", str(data), "build"]
+    assert gb.main([*args, "--check"]) == 1
+    assert "metadata.jsonl is missing" in capsys.readouterr().err
+    assert gb.main(args) == 0
+    assert gb.main([*args, "--check"]) == 0
+
+
+def test_cli_handles_denylist_and_build_io_errors(
+    data: Path, capsys: pytest.CaptureFixture
+) -> None:
+    args = ["--data", str(data)]
+    assert gb.main([*args, "validate", "--denylist", str(data / "missing")]) == 1
+    path = data / "images" / "metadata.jsonl"
+    path.write_bytes(b"\xff")
+    assert gb.main([*args, "build", "--check"]) == 1
+    path.unlink()
+    path.mkdir()
+    assert gb.main([*args, "build"]) == 1
+    output = capsys.readouterr()
+    assert output.err.count("FAIL ") == output.out.count("FAILED:") == 3
+
+
+def test_export_io_failure_leaves_no_partial_files(
+    data: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    def fail(src: Path, dst: Path) -> None:
+        raise OSError("write failure")
+
+    monkeypatch.setattr(gb.shutil, "copyfile", fail)
+    out = tmp_path / "incomplete"
+    assert gb.main(["--data", str(data), "export", "edit", str(out)]) == 1
+    assert "FAIL write failure" in capsys.readouterr().err
+    assert not out.exists() and not list(tmp_path.glob(".incomplete-*"))
+
+
+@pytest.mark.parametrize("break_char", ["\r", "\n", "\v", "\f", "\x1c", "\x85", "\u2028", "\u2029"])
+def test_trigger_rejects_trailing_line_breaks(data: Path, tmp_path: Path, break_char: str) -> None:
+    out = tmp_path / "invalid"
+    args = ["--data", str(data), "export", "edit", str(out), "--trigger", "tag" + break_char]
+    assert gb.main(args) == 1
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    "problem", ["missing", "duplicate", "wrong case", "png as jpg", "jpg as png"]
+)
+def test_invalid_views_stop_build_validation_and_export(
+    data: Path, tmp_path: Path, problem: str, capsys: pytest.CaptureFixture
+) -> None:
+    jpg = data / "images" / "p0001" / "front.jpg"
+    png = jpg.with_suffix(".png")
+    if problem == "missing":
+        jpg.unlink()
+    elif problem == "duplicate":
+        png.write_bytes(fixture_png())
+    elif problem == "wrong case":
+        jpg.rename(jpg.with_suffix(".JpG"))
+    elif problem == "png as jpg":
+        jpg.write_bytes(fixture_png())
+    else:
+        jpg.rename(png)
+    args = ["--data", str(data)]
+    if " as " not in problem:
+        assert gb.main([*args, "validate"]) == 1
+    for command in (["build"], ["validate", "--images"], ["export", "t2i", str(tmp_path / "x")]):
+        assert gb.main([*args, *command]) == 1
+        if " as " in problem:
+            assert "found " in capsys.readouterr().err
+    assert not (tmp_path / "x").exists()
+
+
+def test_mixed_formats_keep_real_paths_and_bytes(
+    data: Path, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    args = ["--data", str(data)]
+    for name in ("p0001/front.jpg", "p0002/back.jpg"):
+        original = data / "images" / name
+        original.unlink()
+        original.with_suffix(".png").write_bytes(fixture_png())
+    assert gb.main([*args, "validate"]) == 1  # Stale JPEG paths
+    assert gb.main([*args, "build"]) == 0
+    assert gb.main([*args, "build", "--check"]) == 0
+    assert gb.main([*args, "validate"]) == 0
+    assert gb.main([*args, "validate", "--images"]) == 0
+    assert "no C2PA manifest" not in capsys.readouterr().err
+    rows = gb.read_jsonl(data / "images" / "metadata.jsonl")
+    assert (rows[0]["width"], rows[0]["height"]) == (80, 40)
+    t2i, edit = tmp_path / "t2i", tmp_path / "edit"
+    assert gb.main([*args, "export", "t2i", str(t2i)]) == 0
+    assert gb.main([*args, "export", "edit", str(edit)]) == 0
+    pairs = gb.read_jsonl(edit / "pairs.jsonl")
+    assert len(pairs) == 8
+    for index, pid, target, front in ((0, "p0001", ".jpg", ".png"), (4, "p0002", ".png", ".jpg")):
+        stem = pid + "_back"
+        assert pairs[index]["image_path"] == "target/" + stem + target
+        assert pairs[index]["control_path"] == "control/" + stem + front
+        for key, name in (("image_path", "back" + target), ("control_path", "front" + front)):
+            expected = (data / "images" / pid / name).read_bytes()
+            assert (edit / pairs[index][key]).read_bytes() == expected
+            assert (t2i / (pid + "_" + name)).read_bytes() == expected
+            assert (t2i / (pid + "_" + name)).with_suffix(".txt").is_file()
+    square = tmp_path / "square"
+    assert gb.main([*args, "export", "edit", str(square), "--square-png"]) == 0
+    with Image.open(square / "control" / "p0001_back.png") as im:
+        assert im.size == (1024, 1024)
+    assert (data / "images" / "p0001" / "front.png").read_bytes() == fixture_png()
+
+
+def test_oversized_json_number_has_context(data: Path, capsys: pytest.CaptureFixture) -> None:
+    (data / "products.jsonl").write_text('{"n":' + "1" * 5000 + "}\n", encoding="utf-8")
+    assert gb.main(["--data", str(data), "validate"]) == 1
+    assert "products.jsonl line 1" in capsys.readouterr().err
+    assert gb.check_privacy(data, None) == ([], [])
+
+
+@pytest.mark.parametrize("palette", [False, True])
+def test_square_png_flattens_transparency_on_white(tmp_path: Path, palette: bool) -> None:
+    src, dst = tmp_path / "input.png", tmp_path / "output.png"
+    im = Image.new("RGBA", (2, 2), (0, 0, 0, 0))
+    im.putpixel((0, 0), (255, 0, 0, 128))
+    if palette:
+        im = im.convert("P")
+    im.save(src)
+    gb.square_png(src, dst, size=2)
+    with Image.open(dst) as result:
+        assert result.getpixel((1, 1)) == (255, 255, 255)
+        assert result.getpixel((0, 0)) == (255, 127, 127)
+
+
+def test_bad_png_chunks_report_failures(data: Path, tmp_path: Path) -> None:
+    from PIL import PngImagePlugin
+
+    args = ["--data", str(data)]
+    path = data / "images" / "p0001" / "front.jpg"
+    path.unlink()
+    png = path.with_suffix(".png")
+    info = PngImagePlugin.PngInfo()
+    info.add_text("Description", "x" * (PngImagePlugin.MAX_TEXT_CHUNK + 1), zip=True)
+    Image.new("RGB", (2, 2)).save(png, pnginfo=info)
+    assert gb.main([*args, "build"]) == 1
+    raw = fixture_png()
+    png.write_bytes(raw[:-12] + chunk(b"key\0\x01", b"zTXt") + raw[-12:])
+    assert gb.main([*args, "validate", "--images"]) == 1
+    assert gb.main([*args, "export", "edit", str(tmp_path / "out")]) == 1
