@@ -591,13 +591,16 @@ def test_square_export_applies_orientation(data: Path, tmp_path: Path, suffix: s
 def test_validate_requires_data_directory(tmp_path: Path) -> None:
     root = tmp_path / "data"
     args = ["--data", str(root), "validate", "--images"]
+    assert gb.main(args) == 1
     assert gb.main([*args, "--load"]) == 1
     root.touch()
+    assert gb.main(args) == 1
     assert gb.main([*args, "--load"]) == 1
     root.unlink()
     root.mkdir()
     (root / "README.md").touch()
     assert gb.main(args) == 0  # Clean checkout with only the dataset card
+    assert gb.main([*args, "--load"]) == 1
 
 
 @pytest.mark.parametrize("name", ["docs/ExampleShop.md", "ExampleShop/guide.md"])
@@ -660,7 +663,7 @@ def test_export_rejects_image_swap(
     def swap(*args, **kwargs):
         errors, warnings = check(*args, **kwargs)
         assert not errors
-        (data / "images" / "p0001" / "front.jpg").write_bytes(signed_jpeg((32, 32)))
+        Image.new("RGB", (64, 64), "blue").save(data / "images" / "p0001" / "front.jpg")
         return errors, warnings
 
     monkeypatch.setattr(gb, "check_metadata", swap)
