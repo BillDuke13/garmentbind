@@ -39,6 +39,18 @@ def test_ignore_images_with_case_sensitive_git(repo: Path) -> None:
     assert ignored.splitlines() == images
 
 
+def test_ignore_dataset_records_outside_default_folders(repo: Path) -> None:
+    shutil.copyfile(ROOT / ".gitignore", repo / ".gitignore")
+    records = [
+        "data/products.jsonl",
+        "scratch/products.jsonl",
+        "scratch/images/metadata.jsonl",
+        "outputs/edit/pairs.jsonl",
+    ]
+    public = ["data/README.md", "data/LICENSE", "scratch/notes.jsonl", "outputs/edit/README.md"]
+    assert git(repo, "check-ignore", *records, *public).splitlines() == records
+
+
 def test_verify_scans_merge_diffs_and_preserves_ranges(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

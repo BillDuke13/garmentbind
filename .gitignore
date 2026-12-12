@@ -16,6 +16,11 @@ data/*
 !data/README.md
 !data/LICENSE
 
+# Dataset and trainer records can also live in custom folders.
+products.jsonl
+metadata.jsonl
+pairs.jsonl
+
 # Trainer exports and local scratch output
 exports/
 

@@ -1,6 +1,6 @@
 # garmentbind
 
-garmentbind binds women's lingerie products to multi-view reference images and multilingual prompts. It is a dataset for text-to-image, image-edit, and text-to-video training, plus one small script that builds, validates, and exports it.
+garmentbind binds women's lingerie products to multi-view reference images and multilingual prompts. It includes a dataset for text-to-image, image-edit, and text-to-video training and a command-line tool that builds, validates, and exports it.
 
 > **Content notice:** the dataset covers women's lingerie. It shows garments only, on a ghost mannequin or invisible leg forms, with no person in any image. The Hub release will be gated to adults.
 >
@@ -28,9 +28,9 @@ uv run garmentbind.py export t2i exports/t2i --lang en --trigger gbnd
 uv run garmentbind.py export edit exports/edit
 ```
 
-Place `products.jsonl`, `images/metadata.jsonl`, and the product folders in `data/`. Each view needs exactly one original file at `images/<product_id>/<view>.jpg` or `images/<product_id>/<view>.png`. Use lowercase names. The extension must match the encoding.
+Place `products.jsonl`, `images/metadata.jsonl`, and the product folders in `data/`. Each view needs exactly one original file at `images/<product_id>/<view>.jpg` or `images/<product_id>/<view>.png`. Use lowercase names and keep the image folders in the dataset. Directory symlinks can cause uploads to omit images, so the toolkit rejects them. The extension must match the encoding.
 
-Without dataset files, `validate` checks the repository files only and prints a warning. Set `GARMENTBIND_DENYLIST` to a file of private terms, one per line. The scan includes the dataset card, license, `.gitattributes`, and both JSONL files, including when you select an external folder with `--data`.
+Without dataset files, `validate` checks the repository files only and prints a warning. Set `GARMENTBIND_DENYLIST` to a file of private terms, one per line. A configured file must contain at least one nonblank, noncomment line. The scan includes the dataset card, license, `.gitattributes`, and both JSONL files, including when you select an external folder with `--data`.
 
 ## Data model
 
@@ -40,7 +40,7 @@ Without dataset files, `validate` checks the repository files only and prints a 
 red satin slip dress, side view, ghost-mannequin product photo on a pure white background
 ```
 
-`build` records the actual path in [ImageFolder](https://huggingface.co/docs/datasets/image_dataset)'s `file_name` field. Run `build --check` to check for a missing or stale metadata file without writing it.
+`build` records the actual path in the [ImageFolder](https://huggingface.co/docs/datasets/image_dataset) field `file_name`. It replaces the metadata file atomically. JSON objects must have unique keys. Use `build --check` to check for a missing or stale file without writing it. Use `validate --load` to verify that the loader retains the product records and binds each image to the correct view, captions, and edit prompt.
 
 `validate` checks the paths, text, positive integer dimensions, and lowercase SHA-256 format. With `--images`, it also decodes each file, compares its encoding, dimensions, and digest, and flags unlisted files. It warns if it cannot identify a [C2PA manifest store](https://spec.c2pa.org/specifications/specifications/2.5/specs/C2PA_Specification.html) in JPEG APP11 segments or a PNG `caBX` chunk. This structural check does not authenticate the claims or verify signatures.
 

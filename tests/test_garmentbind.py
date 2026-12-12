@@ -457,3 +457,131 @@ def test_bad_png_chunks_report_failures(data: Path, tmp_path: Path) -> None:
     png.write_bytes(raw[:-12] + chunk(b"key\0\x01", b"zTXt") + raw[-12:])
     assert gb.main([*args, "validate", "--images"]) == 1
     assert gb.main([*args, "export", "edit", str(tmp_path / "out")]) == 1
+
+
+@pytest.mark.parametrize("link", ["hardlink_to", "symlink_to"])
+def test_build_replaces_link_without_overwriting_source(data: Path, link: str) -> None:
+    path = data / "images" / "metadata.jsonl"
+    source = data / "products.jsonl"
+    original, expected = source.read_bytes(), path.read_bytes()
+    path.unlink()
+    getattr(path, link)(source)
+    assert gb.main(["--data", str(data), "build"]) == 0
+    assert source.read_bytes() == original
+    assert not path.samefile(source)
+    assert path.read_bytes() == expected
+
+
+def test_build_preserves_metadata_on_write_failure(
+    data: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = data / "images"
+    path = folder / "metadata.jsonl"
+    original, entries = path.read_bytes(), set(folder.iterdir())
+
+    def fail(target: Path, *args, **kwargs) -> None:
+        target.write_bytes(b"partial")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "write_text", fail)
+    assert gb.main(["--data", str(data), "build"]) == 1
+    assert path.read_bytes() == original
+    assert set(folder.iterdir()) == entries
+
+
+@pytest.mark.parametrize("contents", ["", " \n  # comment only\n"])
+def test_reject_inactive_denylist(
+    data: Path, tmp_path: Path, contents: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    denylist = tmp_path / "denylist"
+    denylist.write_text(contents, encoding="utf-8")
+    monkeypatch.setenv("GARMENTBIND_DENYLIST", str(denylist))
+    args = ["--data", str(data), "validate"]
+    assert gb.main(args) == 1
+    assert gb.main([*args, "--denylist", str(denylist)]) == 1
+
+
+@pytest.mark.parametrize(
+    ("name", "key", "duplicate"),
+    [
+        ("products.jsonl", "product_id", "product_id"),
+        ("products.jsonl", "front", r"fr\u006fnt"),
+        ("images/metadata.jsonl", "width", "width"),
+    ],
+)
+def test_reject_duplicate_keys(
+    data: Path, tmp_path: Path, name: str, key: str, duplicate: str
+) -> None:
+    path = data / name
+    text = path.read_text(encoding="utf-8")
+    marker = f'"{key}":'
+    shadow = rf'"{duplicate}":"\u0045xampleShop",'
+    path.write_text(text.replace(marker, shadow + marker, 1), encoding="utf-8")
+    assert gb.main(["--data", str(data), "validate"]) == 1
+    denylist = tmp_path / "denylist"
+    denylist.write_text("ExampleShop", encoding="utf-8")
+    errors, _ = gb.check_privacy(data, str(denylist))
+    assert len(errors) == 1 and f"{name}:1" in errors[0]
+
+
+@pytest.mark.parametrize("name", ["images", "images/p0001"])
+def test_reject_directory_links(data: Path, tmp_path: Path, name: str) -> None:
+    folder = data / name
+    target = folder.rename(tmp_path / "external")
+    folder.symlink_to(target, target_is_directory=True)
+    args = ["--data", str(data)]
+    assert gb.main([*args, "build"]) == 1
+    assert gb.main([*args, "validate", "--images"]) == 1
+    assert gb.main([*args, "export", "edit", str(tmp_path / "out")]) == 1
+
+
+def test_export_rejects_dataset_alias(data: Path, tmp_path: Path) -> None:
+    alias = tmp_path / "DATA"
+    if not alias.exists():  # Case-sensitive file system
+        alias.symlink_to(data, target_is_directory=True)
+    assert alias.samefile(data)
+    out = alias / "missing" / "edit"
+    assert gb.main(["--data", str(data), "export", "edit", str(out)]) == 1
+    assert not out.parent.exists()
+
+
+def test_export_uses_validated_rows(
+    data: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read = gb.read_jsonl
+    reads = 0
+
+    def read_once(path: Path) -> list[dict]:
+        nonlocal reads
+        if path.name == "metadata.jsonl":
+            reads += 1
+            if reads > 1:
+                return []
+        return read(path)
+
+    monkeypatch.setattr(gb, "read_jsonl", read_once)
+    out = tmp_path / "edit"
+    assert gb.main(["--data", str(data), "export", "edit", str(out)]) == 0
+    assert reads == 1
+    assert len(read(out / "pairs.jsonl")) == 8
+
+
+@pytest.mark.parametrize("suffix", [".jpg", ".png"])
+def test_square_export_applies_orientation(data: Path, tmp_path: Path, suffix: str) -> None:
+    front = data / "images" / "p0001" / "front.jpg"
+    front.unlink()
+    src = front.with_suffix(suffix)
+    image = Image.new("RGB", (32, 16), "red")
+    image.paste("blue", (16, 0, 32, 16))
+    exif = Image.Exif()
+    exif[274] = 6  # Rotate 90 degrees clockwise.
+    image.save(src, exif=exif)
+    original = src.read_bytes()
+    args = ["--data", str(data)]
+    assert gb.main([*args, "build"]) == 0
+    out = tmp_path / "square"
+    assert gb.main([*args, "export", "t2i", str(out), "--square-png"]) == 0
+    assert src.read_bytes() == original
+    with Image.open(out / "p0001_front.png") as result:
+        assert result.getpixel((512, 128)) == pytest.approx((255, 0, 0), abs=5)
+        assert result.getpixel((512, 896)) == pytest.approx((0, 0, 255), abs=5)

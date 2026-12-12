@@ -15,9 +15,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from c2pa import has_c2pa
+from load_checks import check_load
 
 ROOT = Path(__file__).resolve().parent
 VIEWS = ("front", "back", "side", "angle45", "detail")
@@ -86,6 +87,13 @@ class DataError(Exception):
     """A dataset file that cannot be read."""
 
 
+def unique_object(pairs: list[tuple[str, object]]) -> dict:
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return values
+
+
 def read_jsonl(path: Path) -> list[dict]:
     try:
         text = path.read_text(encoding="utf-8")
@@ -98,7 +106,7 @@ def read_jsonl(path: Path) -> list[dict]:
         if not line.strip():
             continue
         try:
-            row = json.loads(line)
+            row = json.loads(line, object_pairs_hook=unique_object)
         except (ValueError, RecursionError) as exc:
             raise DataError(f"{path.name} line {n}: invalid JSON: {exc}") from exc
         if not isinstance(row, dict):
@@ -122,15 +130,21 @@ def caption(product: dict, view: str, lang: str) -> str:
 
 def image_files(images: Path) -> dict[str, Path]:
     """Index exact names once, even on case-insensitive file systems."""
+    if images.is_symlink():
+        raise DataError("images must not be a directory symlink")
     if not images.is_dir():
         return {}
-    return {
-        f"{folder.name}/{path.name}": path
-        for folder in images.iterdir()
-        if PRODUCT_ID.fullmatch(folder.name) and folder.is_dir()
-        for path in folder.iterdir()
-        if path.suffix in IMAGE_FORMATS and path.is_file()
-    }
+    files = {}
+    for folder in images.iterdir():
+        if not PRODUCT_ID.fullmatch(folder.name):
+            continue
+        if folder.is_symlink():
+            raise DataError(f"images/{folder.name} must not be a directory symlink")
+        if folder.is_dir():
+            for path in folder.iterdir():
+                if path.suffix in IMAGE_FORMATS and path.is_file():
+                    files[f"{folder.name}/{path.name}"] = path
+    return files
 
 
 def view_path(files: dict[str, Path], pid: str, view: str) -> Path:
@@ -235,9 +249,10 @@ def same(a: object, b: object) -> bool:
     return json.dumps(a) == json.dumps(b)
 
 
-def check_metadata(data: Path, products: list[dict], with_images: bool) -> tuple[list, list]:
+def check_metadata(
+    data: Path, products: list[dict], rows: list[dict], with_images: bool
+) -> tuple[list, list]:
     """Return (errors, warnings) for images/metadata.jsonl and, optionally, the image files."""
-    rows = read_jsonl(data / "images" / "metadata.jsonl")
     expected = [(p, v) for p in products for v in VIEWS]
     if len(rows) != len(expected):
         return [f"metadata.jsonl has {len(rows)} rows, expected {len(expected)}: run build"], []
@@ -310,51 +325,37 @@ def display(path: Path, data: Path) -> str:
 
 
 def strings(value: object) -> list[str]:
+    """Walk JSON arrays and key-value pairs, including duplicate keys."""
     if isinstance(value, str):
         return [value]
-    if isinstance(value, dict):
-        value = list(value.values())
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [s for item in value for s in strings(item)]
     return []
 
 
 def check_privacy(data: Path, denylist: str | None) -> tuple[list, list]:
     terms = []
-    if denylist:
+    errors = []
+    if denylist is not None:
         lines = Path(denylist).read_text(encoding="utf-8-sig").splitlines()
         terms = [t.strip().lower() for t in lines if t.strip() and not t.strip().startswith("#")]
+        if not terms:
+            errors.append("the configured denylist has no active terms")
     data_files = [data / name for name in DATA_FILES]
     tracked = tracked_files()
     warnings = [] if tracked is not None else ["not a git checkout: tracked files were not scanned"]
-    errors = []
     for path in sorted({f for f in (tracked or []) + data_files if f.is_file()}):
         pragma_ok = path.suffix == ".py" and path.is_relative_to(ROOT) and data not in path.parents
-        for n, line in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+        for n, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
             if pragma_ok and ALLOW_PRAGMA in line:
                 continue
             texts = [line]
             if path.suffix == ".jsonl" and line.strip():
                 with contextlib.suppress(ValueError, RecursionError):
-                    texts += strings(json.loads(line))
+                    texts += strings(json.loads(line, object_pairs_hook=list))
             if any(PRIVATE_PATH.search(t) or any(w in t.lower() for w in terms) for t in texts):
                 errors.append(f"{display(path, data)}:{n}: private path or denylisted term")
     return errors, warnings
-
-
-def check_load(data: Path, products: list[dict]) -> list[str]:
-    try:
-        from datasets import load_dataset
-    except ImportError:
-        return ["--load needs the load group: uv run --group load garmentbind.py validate --load"]
-    images = load_dataset(str(data), split="train")
-    table = load_dataset("json", data_files=str(data / "products.jsonl"), split="train")
-    errors = []
-    if len(images) != len(products) * len(VIEWS):
-        errors.append(f"load_dataset images: {len(images)} rows")
-    if len(table) != len(products):
-        errors.append(f"load_dataset products: {len(table)} rows")
-    return errors
 
 
 def report(errors: list[str], warnings: list[str], summary: str) -> int:
@@ -381,25 +382,32 @@ def cmd_build(args: argparse.Namespace) -> int:
             return report([f"{path.name} is out of date: run build"], [], "build --check")
         print(f"{path.name} is up to date")
         return 0
-    path.write_text(text, encoding="utf-8")
+    # Replace the directory entry without truncating a linked file or a shared cache blob.
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".build-") as tmp:
+        pending = Path(tmp) / path.name
+        pending.write_text(text, encoding="utf-8")
+        if not path.is_symlink() and path.is_file():
+            pending.chmod(path.stat().st_mode & 0o777)
+        pending.replace(path)
     print(f"wrote {len(products) * len(VIEWS)} rows to {path}")
     return 0
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
     errors, warnings = [], []
-    if not args.denylist:
+    if args.denylist is None:
         warnings.append("GARMENTBIND_DENYLIST is not set: the private denylist was not checked")
     if (args.data / "products.jsonl").is_file() or (args.data / "images").exists():
         products = read_jsonl(args.data / "products.jsonl")
         errors += check_products(products)
         summary = f"{len(products)} products, {len(products) * len(VIEWS)} images"
         if not errors:
-            found, warned = check_metadata(args.data, products, args.images)
+            rows = read_jsonl(args.data / "images" / "metadata.jsonl")
+            found, warned = check_metadata(args.data, products, rows, args.images)
             errors += found
             warnings += warned
-        if args.load and not errors:
-            errors += check_load(args.data, products)
+            if args.load and not errors:
+                errors += check_load(args.data, products, rows)
     else:
         summary = f"no dataset in {args.data.name}/: checked repository files only"
         warnings.append("dataset files are absent, so the data checks did not run")
@@ -409,7 +417,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
 def square_png(src: Path, dst: Path, size: int = 1024) -> None:
     with Image.open(src) as im:
-        im = im.convert("RGBA")
+        im = ImageOps.exif_transpose(im).convert("RGBA")
         side = max(im.size)
         canvas = Image.new("RGB", (side, side), "white")
         canvas.paste(im, ((side - im.width) // 2, (side - im.height) // 2), mask=im)
@@ -465,7 +473,7 @@ def write_export(args: argparse.Namespace, rows: list[dict], out: Path) -> int:
 
 def cmd_export(args: argparse.Namespace) -> int:
     out = args.out.resolve()
-    if out == args.data.resolve() or args.data.resolve() in out.parents:
+    if any(parent.exists() and parent.samefile(args.data) for parent in (out, *out.parents)):
         return report([f"{args.out} is inside the dataset folder"], [], "export")
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         return report([f"{args.out} is not an empty folder"], [], "export")
@@ -474,10 +482,10 @@ def cmd_export(args: argparse.Namespace) -> int:
     products = read_jsonl(args.data / "products.jsonl")
     errors = check_products(products)
     if not errors:
-        errors, _ = check_metadata(args.data, products, with_images=True)
+        rows = read_jsonl(args.data / "images" / "metadata.jsonl")
+        errors, _ = check_metadata(args.data, products, rows, with_images=True)
     if errors:
         return report(errors, [], "export stopped before writing; fix the dataset first")
-    rows = read_jsonl(args.data / "images" / "metadata.jsonl")
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=f".{out.name}-", dir=out.parent))
     umask = os.umask(0)
