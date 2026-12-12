@@ -40,11 +40,16 @@ def check_load(data: Path, products: list[dict], rows: list[dict]) -> list[str]:
                     return [f"load_dataset images: missing columns {sorted(missing)}"]
 
             # Inspect each reference before decoding it. Row order can vary by file format.
-            pending = {str(data / "images" / row["file_name"]): row for row in rows}
+            pending = {data / "images" / row["file_name"]: row for row in rows}
             for item in images.cast_column("image", Image(decode=False)):
                 ref = item["image"]
-                row = pending.pop(ref["path"], None) if isinstance(ref, dict) else None
-                if row is None or ref.get("bytes") is not None:
+                if not isinstance(ref, dict) or ref.get("bytes") is not None:
+                    return ["load_dataset images: expected a local image reference"]
+                path = ref.get("path")
+                if not isinstance(path, str) or "://" in path:
+                    return ["load_dataset images: expected a local image reference"]
+                row = pending.pop(Path(path), None)
+                if row is None:
                     return ["load_dataset images: unexpected or duplicate image reference"]
                 for key, value in row.items():
                     if key != "file_name" and item[key] != value:

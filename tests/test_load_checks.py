@@ -104,6 +104,31 @@ def test_duplicate_image_reference(loaded) -> None:
     assert "duplicate" in check_load(*args)[0]
 
 
+def test_equivalent_local_image_reference(loaded) -> None:
+    args, images, _, _ = loaded
+    ref = images[0]["image"]
+    path = Path(ref["path"])
+    # On Windows this also mixes native directory separators with a POSIX suffix.
+    ref["path"] = f"{path.parent}/./{path.name}"
+    assert check_load(*args) == []
+
+
+@pytest.mark.parametrize(
+    "ref", [None, {}, {"path": []}, {"path": "https://example.org/back.png"}, {"path": "other.png"}]
+)
+def test_invalid_reference_is_never_decoded(loaded, monkeypatch, ref) -> None:
+    args, images, _, _ = loaded
+    images[0]["image"] = ref
+    monkeypatch.setattr(ImageFeature, "decode_example", lambda *_: pytest.fail("unexpected decode"))
+    assert "image reference" in check_load(*args)[0]
+
+
+def test_embedded_bytes_cannot_override_local_file(loaded) -> None:
+    args, images, _, _ = loaded
+    images[0]["image"]["bytes"] = b"override"
+    assert "image reference" in check_load(*args)[0]
+
+
 def test_products_must_match(loaded) -> None:
     args, _, table, _ = loaded
     table[0]["prompts"] = {"front": "Back", "back": "Front"}

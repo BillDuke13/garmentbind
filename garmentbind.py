@@ -81,7 +81,6 @@ ALLOW_PRAGMA = "privacy: allow"  # skips one line of a tracked .py file in the p
 IMAGE_FORMATS = {".jpg": "JPEG", ".png": "PNG"}
 PNG_END = bytes.fromhex("0000000049454e44ae426082")  # Zero-length IEND and its CRC
 DATA_FILES = {".gitattributes", "README.md", "LICENSE", "products.jsonl", "images/metadata.jsonl"}
-SKIPPED_DIRS = (".git", ".cache")  # git internals and the huggingface_hub local cache
 
 
 class DataError(Exception):
@@ -192,7 +191,7 @@ def image_info(path: Path, blob: bytes, *, decode: bool = False) -> dict:
             # Pillow requires a fresh stream for pixel decoding after verify().
             with Image.open(io.BytesIO(blob)) as png:
                 png.load()
-    except (ValueError, SyntaxError) as exc:
+    except (ValueError, SyntaxError, IndexError) as exc:
         raise DataError(f"invalid image: {exc}") from exc
     return {
         "width": width,
@@ -303,15 +302,28 @@ def check_metadata(
         if not has_c2pa(blob):
             warnings.append(f"{name}: no C2PA manifest")
     if with_images:
-        for path in sorted(data.rglob("*")):
-            rel = path.relative_to(data).as_posix()
-            if not path.is_file() or rel in listed or rel.split("/")[0] in SKIPPED_DIRS:
-                continue
-            if path.name == ".DS_Store":
-                warnings.append(f"{rel}: delete it before an upload")
-            else:
-                errors.append(f"{rel}: file is not part of the dataset")
+        check_unlisted(data, listed, errors, warnings)
     return errors, warnings
+
+
+def check_unlisted(data: Path, listed: set[str], errors: list, warnings: list) -> None:
+    """Check the upload inventory without echoing arbitrary local filenames."""
+    unexpected = 0
+    pending = [data]
+    while pending:
+        for path in pending.pop().iterdir():
+            rel = path.relative_to(data).as_posix()
+            if rel in listed or rel == ".git":
+                continue
+            if not path.is_symlink() and path.is_dir():
+                if rel != ".cache/huggingface":
+                    pending.append(path)
+            elif path.name == ".DS_Store":
+                warnings.append(".DS_Store: delete it before an upload")
+            else:
+                unexpected += 1
+    if unexpected:
+        errors.append(f"dataset contains {unexpected} unlisted file(s)")
 
 
 def tracked_files() -> list[Path] | None:
@@ -320,17 +332,11 @@ def tracked_files() -> list[Path] | None:
         out = subprocess.run(
             ["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, text=True, check=True
         ).stdout
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.CalledProcessError) as exc:
+        if any((parent / ".git").exists() for parent in (ROOT, *ROOT.parents)):
+            raise DataError("cannot enumerate tracked files for the privacy scan") from exc
         return None
     return [ROOT / name for name in out.split("\0") if name and name != "uv.lock"]
-
-
-def display(path: Path, data: Path) -> str:
-    for base, label in ((data, data.name), (ROOT, "")):
-        if path.is_relative_to(base):
-            rel = path.relative_to(base).as_posix()
-            return f"{label}/{rel}" if label else rel
-    return path.name
 
 
 def strings(value: object) -> list[str]:
@@ -350,19 +356,32 @@ def check_privacy(data: Path, denylist: str | None) -> tuple[list, list]:
         terms = [t.strip().lower() for t in lines if t.strip() and not t.strip().startswith("#")]
         if not terms:
             errors.append("the configured denylist has no active terms")
-    data_files = [data / name for name in DATA_FILES]
+
+    def private(text: str) -> bool:
+        return bool(PRIVATE_PATH.search(text)) or any(term in text.lower() for term in terms)
+
+    data_files = {data / name for name in DATA_FILES if (data / name).is_file()}
     tracked = tracked_files()
     warnings = [] if tracked is not None else ["not a git checkout: tracked files were not scanned"]
-    for path in sorted(set((tracked or []) + data_files)):
-        name = (
-            path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else display(path, data)
-        )
-        if any(term in name.lower() for term in terms):
+    repo_files = set(tracked or [])
+    for path in sorted(repo_files | data_files):
+        names = []
+        if path in repo_files:
+            names.append(path.relative_to(ROOT).as_posix())
+        if path in data_files:
+            names.append(path.relative_to(data).as_posix())
+        if any(private(name) for name in names):
             errors.append("a public file path contains a denylisted term")
             continue
+        name = names[0] if path in repo_files else f"data/{names[0]}"
+        if path in repo_files and path.is_symlink():
+            if private(os.readlink(path)):
+                errors.append(f"{name}: private path or denylisted term in symlink")
+            if path not in data_files:
+                continue
         if not path.is_file():
             continue
-        pragma_ok = path.suffix == ".py" and path.is_relative_to(ROOT) and data not in path.parents
+        pragma_ok = path.suffix == ".py" and path in repo_files and path not in data_files
         for n, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
             if pragma_ok and ALLOW_PRAGMA in line:
                 continue
@@ -370,8 +389,8 @@ def check_privacy(data: Path, denylist: str | None) -> tuple[list, list]:
             if path.suffix == ".jsonl" and line.strip():
                 with contextlib.suppress(ValueError, RecursionError):
                     texts += strings(json.loads(line, object_pairs_hook=list))
-            if any(PRIVATE_PATH.search(t) or any(w in t.lower() for w in terms) for t in texts):
-                errors.append(f"{display(path, data)}:{n}: private path or denylisted term")
+            if any(private(t) for t in texts):
+                errors.append(f"{name}:{n}: private path or denylisted term")
     return errors, warnings
 
 
@@ -428,8 +447,10 @@ def cmd_validate(args: argparse.Namespace) -> int:
             if args.load and not errors:
                 errors += check_load(args.data, products, rows)
     else:
-        summary = f"no dataset in {args.data.name}/: checked repository files only"
+        summary = "no dataset: checked repository files only"
         warnings.append("dataset files are absent, so the data checks did not run")
+        if args.images:
+            check_unlisted(args.data, DATA_FILES, errors, warnings)
     found, warned = check_privacy(args.data, args.denylist)
     return report(errors + found, warnings + warned, summary)
 

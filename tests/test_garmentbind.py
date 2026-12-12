@@ -634,13 +634,17 @@ def install_front_png(data: Path, blob: bytes) -> None:
     assert gb.main(["--data", str(data), "build"]) == 0
 
 
-@pytest.mark.parametrize("damage", ["idat_crc", "missing_iend"])
+@pytest.mark.parametrize("damage", ["idat_crc", "missing_iend", "missing_idat"])
 def test_png_integrity(data: Path, tmp_path: Path, damage: str) -> None:
     raw = fixture_png()
     install_front_png(data, raw)
     # The IDAT checksum ends immediately before the 12-byte IEND chunk.
     bad_crc = raw[:-13] + bytes([raw[-13] ^ 1]) + raw[-12:]
-    damaged = bad_crc if damage == "idat_crc" else raw[:-12]
+    damaged = {
+        "idat_crc": bad_crc,
+        "missing_iend": raw[:-12],
+        "missing_idat": raw[:33] + gb.PNG_END,
+    }[damage]
     (data / "images" / "p0001" / "front.png").write_bytes(damaged)
     # A matching digest cannot prove that the PNG structure is intact.
     metadata = data / "images" / "metadata.jsonl"
