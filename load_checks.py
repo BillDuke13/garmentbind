@@ -1,5 +1,6 @@
 """Check that the optional datasets loader preserves local records and image bindings."""
 
+import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -52,7 +53,10 @@ def check_load(data: Path, products: list[dict], rows: list[dict]) -> list[str]:
                 if row is None:
                     return ["load_dataset images: unexpected or duplicate image reference"]
                 for key, value in row.items():
-                    if key != "file_name" and item[key] != value:
+                    if key == "file_name":
+                        continue
+                    actual = item[key]
+                    if type(actual) is not type(value) or actual != value:
                         return [f"load_dataset images: {row['file_name']} differs in {key}"]
                 with feature.decode_example(ref) as image:
                     image.load()
@@ -65,6 +69,8 @@ def check_load(data: Path, products: list[dict], rows: list[dict]) -> list[str]:
         TypeError,
         SyntaxError,
         RuntimeError,
+        IndexError,
+        struct.error,
     ) as exc:
         return [f"load_dataset failed: {type(exc).__name__}"]
     return []

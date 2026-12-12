@@ -199,6 +199,21 @@ def test_validate_rejects_bad_product_fields(data: Path) -> None:
     assert gb.main(["--data", str(data), "validate"]) == 1
 
 
+@pytest.mark.parametrize("key", ["product_id", "role", "display", "garment_type", "ExampleShop"])
+def test_product_errors_hide_private_input(
+    data: Path, tmp_path: Path, key: str, capsys: pytest.CaptureFixture
+) -> None:
+    products = gb.read_jsonl(data / "products.jsonl")
+    products[0][key] = "unexpected" if key == "ExampleShop" else "ExampleShop"
+    (data / "products.jsonl").write_text(gb.dump_jsonl(products), encoding="utf-8")
+    denylist = tmp_path / "terms"
+    denylist.write_text("exampleshop\n", encoding="utf-8")
+    assert gb.main(["--data", str(data), "validate", "--denylist", str(denylist)]) == 1
+    output = capsys.readouterr()
+    assert "products.jsonl line 1" in output.err
+    assert "exampleshop" not in (output.out + output.err).lower()
+
+
 def test_export_t2i_copies_originals_with_captions(data: Path, tmp_path: Path) -> None:
     out = tmp_path / "t2i"
     previous = os.umask(0o022)
@@ -443,21 +458,34 @@ def test_square_png_flattens_transparency_on_white(tmp_path: Path, palette: bool
         assert result.getpixel((0, 0)) == (255, 127, 127)
 
 
-def test_bad_png_chunks_report_failures(data: Path, tmp_path: Path) -> None:
+def replace_front_png_with_matching_digest(data: Path, damaged: bytes) -> None:
+    (data / "images" / "p0001" / "front.png").write_bytes(damaged)
+    metadata = data / "images" / "metadata.jsonl"
+    rows = gb.read_jsonl(metadata)
+    rows[0]["sha256"] = hashlib.sha256(damaged).hexdigest()
+    metadata.write_text(gb.dump_jsonl(rows), encoding="utf-8")
+
+
+def test_bad_png_chunks_report_failures(
+    data: Path, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
     from PIL import PngImagePlugin
 
     args = ["--data", str(data)]
-    path = data / "images" / "p0001" / "front.jpg"
-    path.unlink()
-    png = path.with_suffix(".png")
+    raw = fixture_png()
+    install_front_png(data, raw)
+    png = data / "images" / "p0001" / "front.png"
     info = PngImagePlugin.PngInfo()
     info.add_text("Description", "x" * (PngImagePlugin.MAX_TEXT_CHUNK + 1), zip=True)
     Image.new("RGB", (2, 2)).save(png, pnginfo=info)
     assert gb.main([*args, "build"]) == 1
-    raw = fixture_png()
-    png.write_bytes(raw[:-12] + chunk(b"key\0\x01", b"zTXt") + raw[-12:])
-    assert gb.main([*args, "validate", "--images"]) == 1
-    assert gb.main([*args, "export", "edit", str(tmp_path / "out")]) == 1
+    capsys.readouterr()
+    damaged = raw[:-12] + chunk(b"key\0\x01", b"zTXt") + raw[-12:]
+    replace_front_png_with_matching_digest(data, damaged)
+    assert gb.main([*args, "validate"]) == 0
+    for command in (["validate", "--images"], ["export", "edit", str(tmp_path / "out")]):
+        assert gb.main([*args, *command]) == 1
+        assert "front.png: cannot decode" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("link", ["hardlink_to", "symlink_to"])
@@ -645,12 +673,8 @@ def test_png_integrity(data: Path, tmp_path: Path, damage: str) -> None:
         "missing_iend": raw[:-12],
         "missing_idat": raw[:33] + gb.PNG_END,
     }[damage]
-    (data / "images" / "p0001" / "front.png").write_bytes(damaged)
     # A matching digest cannot prove that the PNG structure is intact.
-    metadata = data / "images" / "metadata.jsonl"
-    rows = gb.read_jsonl(metadata)
-    rows[0]["sha256"] = hashlib.sha256(damaged).hexdigest()
-    metadata.write_text(gb.dump_jsonl(rows), encoding="utf-8")
+    replace_front_png_with_matching_digest(data, damaged)
     args = ["--data", str(data)]
     assert gb.main([*args, "validate", "--images"]) == 1
     assert gb.main([*args, "export", "t2i", str(tmp_path / "out")]) == 1
@@ -692,11 +716,12 @@ def test_square_canvas_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         assert im.getextrema() == ((0, 255),) * 3
 
 
+@pytest.mark.parametrize("header", [b"broken TIFF header", b"II\x2a\x00"])
 def test_square_export_reports_bad_exif(
-    data: Path, tmp_path: Path, capsys: pytest.CaptureFixture
+    data: Path, tmp_path: Path, capsys: pytest.CaptureFixture, header: bytes
 ) -> None:
     raw = fixture_png()
-    install_front_png(data, raw[:33] + chunk(b"broken TIFF header", b"eXIf") + raw[33:])
+    install_front_png(data, raw[:33] + chunk(header, b"eXIf") + raw[33:])
     out = tmp_path / "square"
     assert gb.main(["--data", str(data), "export", "t2i", str(out), "--square-png"]) == 1
     assert "front.png" in capsys.readouterr().err

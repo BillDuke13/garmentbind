@@ -59,13 +59,29 @@ def test_broken_tracked_link_target_is_checked(
     assert target not in output.out + output.err
 
 
-@pytest.mark.parametrize("name", ["source.jpg", "notes.txt", ".cache/notes.txt"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "source.jpg",
+        "notes.txt",
+        ".cache/notes.txt",
+        "LICENSE/notes.txt",
+        ".gitattributes/source.jpg",
+    ],
+)
 def test_card_only_checkout_rejects_unlisted_files(card: Path, name: str) -> None:
     cache = card / ".cache" / "huggingface"
     cache.mkdir(parents=True)
     (cache / "download.lock").touch()
     assert validate(card) == 0
+    (card / name).parent.mkdir(exist_ok=True)
     (card / name).touch()
+    assert validate(card) == 1
+
+
+@pytest.mark.parametrize("name", ["LICENSE", ".gitattributes", "products.jsonl"])
+def test_card_only_checkout_rejects_broken_links(card: Path, name: str) -> None:
+    (card / name).symlink_to("absent")
     assert validate(card) == 1
 
 

@@ -1,5 +1,6 @@
 """Exercise the optional loader contract without requiring the load dependency group."""
 
+import struct
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -98,6 +99,19 @@ def test_imagefolder_wrong_binding(loaded, field: str) -> None:
     assert field in check_load(*args)[0]
 
 
+@pytest.mark.parametrize(
+    ("field", "expected", "actual"), [("width", 64, 64.0), ("azimuth_deg", 0, False)]
+)
+def test_imagefolder_requires_exact_metadata_types(loaded, field, expected, actual) -> None:
+    args, images, _, _ = loaded
+    for row in args[2]:
+        row[field] = expected
+    for item in images:
+        item[field] = expected
+    images[1][field] = actual
+    assert check_load(*args) == [f"load_dataset images: p0001/front.jpg differs in {field}"]
+
+
 def test_duplicate_image_reference(loaded) -> None:
     args, images, _, _ = loaded
     images[1] = images[0]
@@ -143,7 +157,7 @@ class MockYAMLError(Exception):
     pass
 
 
-@pytest.mark.parametrize("error", [RuntimeError, MockDatasetsError, MockYAMLError])
+@pytest.mark.parametrize("error", [RuntimeError, MockDatasetsError, MockYAMLError, struct.error])
 def test_loader_error_redacts_details(loaded, monkeypatch: pytest.MonkeyPatch, error) -> None:
     def fail(*args, **kwargs):
         raise error("sensitive loader detail")

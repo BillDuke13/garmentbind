@@ -28,6 +28,19 @@ def git(repo: Path, *args: str) -> str:
     ).stdout
 
 
+def test_ignore_credentials_in_root_and_nested_folders(repo: Path) -> None:
+    shutil.copyfile(ROOT / ".gitignore", repo / ".gitignore")
+    private = [
+        ".env",
+        ".pypirc",
+        "tools/.pypirc",
+        ".streamlit/secrets.toml",
+        "apps/demo/.streamlit/secrets.toml",
+    ]
+    public = [".pypirc.example", "tools/secrets.toml", "apps/demo/.streamlit/config.toml"]
+    assert git(repo, "check-ignore", *private, *public).splitlines() == private
+
+
 def test_ignore_images_with_case_sensitive_git(repo: Path) -> None:
     shutil.copyfile(ROOT / ".gitignore", repo / ".gitignore")
     images = [

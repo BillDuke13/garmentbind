@@ -9,6 +9,8 @@ __pycache__/
 .env
 .env.*
 .envrc
+.pypirc
+**/.streamlit/secrets.toml
 
 # Dataset files live on the Hugging Face Hub, not in git.
 # Only the dataset card and the data license are tracked.

@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -191,7 +192,7 @@ def image_info(path: Path, blob: bytes, *, decode: bool = False) -> dict:
             # Pillow requires a fresh stream for pixel decoding after verify().
             with Image.open(io.BytesIO(blob)) as png:
                 png.load()
-    except (ValueError, SyntaxError, IndexError) as exc:
+    except (ValueError, SyntaxError, IndexError, struct.error) as exc:
         raise DataError(f"invalid image: {exc}") from exc
     return {
         "width": width,
@@ -224,11 +225,11 @@ def check_products(products: list[dict]) -> list[str]:
     for n, p in enumerate(products, 1):
         where = f"products.jsonl line {n}"
         if set(p) != PRODUCT_KEYS:
-            errors.append(f"{where}: keys {sorted(p)} != {sorted(PRODUCT_KEYS)}")
+            errors.append(f"{where}: expected exactly the keys {sorted(PRODUCT_KEYS)}")
             continue
         pid = p["product_id"]
         if not isinstance(pid, str) or not PRODUCT_ID.fullmatch(pid) or pid in seen:
-            errors.append(f"{where}: bad or duplicate product_id {pid!r}")
+            errors.append(f"{where}: bad or duplicate product_id (expected p and four digits)")
         else:
             seen.add(pid)
         for key, allowed in (
@@ -237,7 +238,7 @@ def check_products(products: list[dict]) -> list[str]:
             ("garment_type", GARMENT_TYPES),
         ):
             if p[key] not in allowed:
-                errors.append(f"{where}: {key} {p[key]!r} not in {allowed}")
+                errors.append(f"{where}: {key} must be one of {allowed}")
         for key, names in (("description", LANGS), ("prompts", VIEWS)):
             value = p[key]
             if not isinstance(value, dict) or set(value) != set(names):
@@ -313,7 +314,11 @@ def check_unlisted(data: Path, listed: set[str], errors: list, warnings: list) -
     while pending:
         for path in pending.pop().iterdir():
             rel = path.relative_to(data).as_posix()
-            if rel in listed or rel == ".git":
+            if rel == ".git":
+                continue
+            if rel in listed:
+                if not path.is_file():
+                    errors.append(f"{rel}: expected a regular file")
                 continue
             if not path.is_symlink() and path.is_dir():
                 if rel != ".cache/huggingface":
@@ -477,7 +482,7 @@ def place(images: Path, row: dict, dst_stem: Path, square: bool) -> Path:
         dst = dst_stem.with_suffix(".png")
         try:
             square_png(io.BytesIO(blob), dst)
-        except (SyntaxError, ValueError, TypeError) as exc:
+        except (SyntaxError, ValueError, TypeError, IndexError, struct.error) as exc:
             raise DataError(f"{row['file_name']}: invalid image metadata") from exc
     else:
         dst = dst_stem.with_suffix(src.suffix)
