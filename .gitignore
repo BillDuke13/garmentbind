@@ -20,6 +20,11 @@ data/*
 products.jsonl
 metadata.jsonl
 pairs.jsonl
+p[0-9][0-9][0-9][0-9]_front.txt
+p[0-9][0-9][0-9][0-9]_back.txt
+p[0-9][0-9][0-9][0-9]_side.txt
+p[0-9][0-9][0-9][0-9]_angle45.txt
+p[0-9][0-9][0-9][0-9]_detail.txt
 
 # Trainer exports and local scratch output
 exports/

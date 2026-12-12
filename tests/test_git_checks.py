@@ -51,6 +51,28 @@ def test_ignore_dataset_records_outside_default_folders(repo: Path) -> None:
     assert git(repo, "check-ignore", *records, *public).splitlines() == records
 
 
+def test_ignore_trainer_captions_by_exact_filename(repo: Path) -> None:
+    shutil.copyfile(ROOT / ".gitignore", repo / ".gitignore")
+    captions = [
+        "exports/t2i/p0001_front.txt",
+        "p0001_back.txt",
+        "custom/t2i/p0001_front.txt",
+        "custom/t2i/p0090_side.txt",
+        "outputs/edit/target/p1234_angle45.txt",
+        "outputs/edit/target/p9999_detail.txt",
+    ]
+    public = [
+        "custom/t2i/notes.txt",
+        "outputs/edit/target/p1234_notes.txt",
+        "p000_front.txt",
+        "p00001_back.txt",
+        "p00x1_side.txt",
+        "notes_p1234_angle45.txt",
+        "p9999_detail.txt.bak",
+    ]
+    assert git(repo, "check-ignore", *captions, *public).splitlines() == captions
+
+
 def test_verify_scans_merge_diffs_and_preserves_ranges(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

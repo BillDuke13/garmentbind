@@ -70,7 +70,7 @@ def loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setitem(sys.modules, "datasets", module)
     monkeypatch.setitem(sys.modules, "yaml", SimpleNamespace(YAMLError=MockYAMLError))
     monkeypatch.setitem(
-        sys.modules, "datasets.exceptions", SimpleNamespace(DatasetsError=RuntimeError)
+        sys.modules, "datasets.exceptions", SimpleNamespace(DatasetsError=MockDatasetsError)
     )
     return (tmp_path, products, rows), images, table, caches
 
@@ -110,11 +110,15 @@ def test_products_must_match(loaded) -> None:
     assert "products" in check_load(*args)[0]
 
 
+class MockDatasetsError(Exception):
+    pass
+
+
 class MockYAMLError(Exception):
     pass
 
 
-@pytest.mark.parametrize("error", [RuntimeError, MockYAMLError])
+@pytest.mark.parametrize("error", [RuntimeError, MockDatasetsError, MockYAMLError])
 def test_loader_error_redacts_details(loaded, monkeypatch: pytest.MonkeyPatch, error) -> None:
     def fail(*args, **kwargs):
         raise error("sensitive loader detail")

@@ -1,5 +1,6 @@
 """Tests for garmentbind.py with generated fixture images."""
 
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -338,10 +339,10 @@ def test_cli_handles_denylist_and_build_io_errors(
 def test_export_io_failure_leaves_no_partial_files(
     data: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
-    def fail(src: Path, dst: Path) -> None:
+    def fail(dst: Path, blob: bytes) -> None:
         raise OSError("write failure")
 
-    monkeypatch.setattr(gb.shutil, "copyfile", fail)
+    monkeypatch.setattr(Path, "write_bytes", fail)
     out = tmp_path / "incomplete"
     assert gb.main(["--data", str(data), "export", "edit", str(out)]) == 1
     assert "FAIL write failure" in capsys.readouterr().err
@@ -585,3 +586,111 @@ def test_square_export_applies_orientation(data: Path, tmp_path: Path, suffix: s
     with Image.open(out / "p0001_front.png") as result:
         assert result.getpixel((512, 128)) == pytest.approx((255, 0, 0), abs=5)
         assert result.getpixel((512, 896)) == pytest.approx((0, 0, 255), abs=5)
+
+
+def test_validate_requires_data_directory(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    args = ["--data", str(root), "validate", "--images"]
+    assert gb.main([*args, "--load"]) == 1
+    root.touch()
+    assert gb.main([*args, "--load"]) == 1
+    root.unlink()
+    root.mkdir()
+    (root / "README.md").touch()
+    assert gb.main(args) == 0  # Clean checkout with only the dataset card
+
+
+@pytest.mark.parametrize("name", ["docs/ExampleShop.md", "ExampleShop/guide.md"])
+def test_denylist_checks_relative_names_without_disclosure(
+    data: Path,
+    tmp_path: Path,
+    name: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    root = tmp_path / "ExampleShop-local"
+    file = root / name
+    file.parent.mkdir(parents=True)
+    file.touch()
+    denylist = tmp_path / "denylist"
+    denylist.write_text("exampleshop\n", encoding="utf-8")
+    monkeypatch.setattr(gb, "ROOT", root)
+    monkeypatch.setattr(gb, "tracked_files", lambda: [file])
+    args = ["--data", str(data), "validate", "--denylist", str(denylist)]
+    assert gb.main(args) == 1
+    result = capsys.readouterr()
+    assert "exampleshop" not in (result.out + result.err).lower()
+    file = file.rename(root / "guide.md")
+    assert gb.main(args) == 0
+
+
+def install_front_png(data: Path, blob: bytes) -> None:
+    front = data / "images" / "p0001" / "front.jpg"
+    front.unlink()
+    front.with_suffix(".png").write_bytes(blob)
+    assert gb.main(["--data", str(data), "build"]) == 0
+
+
+@pytest.mark.parametrize("damage", ["idat_crc", "missing_iend"])
+def test_png_integrity(data: Path, tmp_path: Path, damage: str) -> None:
+    raw = fixture_png()
+    install_front_png(data, raw)
+    # The IDAT checksum ends immediately before the 12-byte IEND chunk.
+    bad_crc = raw[:-13] + bytes([raw[-13] ^ 1]) + raw[-12:]
+    damaged = bad_crc if damage == "idat_crc" else raw[:-12]
+    (data / "images" / "p0001" / "front.png").write_bytes(damaged)
+    # A matching digest cannot prove that the PNG structure is intact.
+    metadata = data / "images" / "metadata.jsonl"
+    rows = gb.read_jsonl(metadata)
+    rows[0]["sha256"] = hashlib.sha256(damaged).hexdigest()
+    metadata.write_text(gb.dump_jsonl(rows), encoding="utf-8")
+    args = ["--data", str(data)]
+    assert gb.main([*args, "validate", "--images"]) == 1
+    assert gb.main([*args, "export", "t2i", str(tmp_path / "out")]) == 1
+    assert not (tmp_path / "out").exists()
+    assert gb.main([*args, "build"]) == 1
+
+
+@pytest.mark.parametrize("options", [[], ["--square-png"]])
+def test_export_rejects_image_swap(
+    data: Path, tmp_path: Path, options: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    check = gb.check_metadata
+
+    def swap(*args, **kwargs):
+        errors, warnings = check(*args, **kwargs)
+        assert not errors
+        (data / "images" / "p0001" / "front.jpg").write_bytes(signed_jpeg((32, 32)))
+        return errors, warnings
+
+    monkeypatch.setattr(gb, "check_metadata", swap)
+    out = tmp_path / "edit"
+    assert gb.main(["--data", str(data), "export", "edit", str(out), *options]) == 1
+    assert not out.exists() and not list(tmp_path.glob(".edit-*"))
+
+
+def test_square_canvas_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    src, dst = tmp_path / "input.png", tmp_path / "output.png"
+    Image.new("RGB", (4096, 1), "black").save(src)
+    new = Image.new
+
+    def bounded(mode, size, *args, **kwargs):
+        assert max(size) <= 32
+        return new(mode, size, *args, **kwargs)
+
+    monkeypatch.setattr(Image, "new", bounded)
+    gb.square_png(src, dst, size=32)
+    with Image.open(dst) as im:
+        assert im.size == (32, 32)
+        assert im.getextrema() == ((0, 255),) * 3
+
+
+def test_square_export_reports_bad_exif(
+    data: Path, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    raw = fixture_png()
+    install_front_png(data, raw[:33] + chunk(b"broken TIFF header", b"eXIf") + raw[33:])
+    out = tmp_path / "square"
+    assert gb.main(["--data", str(data), "export", "t2i", str(out), "--square-png"]) == 1
+    assert "front.png" in capsys.readouterr().err
+    assert not out.exists()

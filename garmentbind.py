@@ -79,6 +79,7 @@ PRIVATE_PATH = re.compile(
 )
 ALLOW_PRAGMA = "privacy: allow"  # skips one line of a tracked .py file in the privacy scan
 IMAGE_FORMATS = {".jpg": "JPEG", ".png": "PNG"}
+PNG_END = bytes.fromhex("0000000049454e44ae426082")  # Zero-length IEND and its CRC
 DATA_FILES = {".gitattributes", "README.md", "LICENSE", "products.jsonl", "images/metadata.jsonl"}
 SKIPPED_DIRS = (".git", ".cache")  # git internals and the huggingface_hub local cache
 
@@ -180,9 +181,17 @@ def image_info(path: Path, blob: bytes, *, decode: bool = False) -> dict:
             expected = IMAGE_FORMATS[path.suffix]
             if im.format != expected:
                 raise DataError(f"expected {expected} for {path.name}, found {im.format}")
-            if decode:
-                im.load()
             width, height = im.size
+            if expected == "PNG":
+                if not blob.endswith(PNG_END):
+                    raise DataError("missing or invalid PNG end chunk")
+                im.verify()
+            elif decode:
+                im.load()
+        if decode and expected == "PNG":
+            # Pillow requires a fresh stream for pixel decoding after verify().
+            with Image.open(io.BytesIO(blob)) as png:
+                png.load()
     except (ValueError, SyntaxError) as exc:
         raise DataError(f"invalid image: {exc}") from exc
     return {
@@ -344,7 +353,15 @@ def check_privacy(data: Path, denylist: str | None) -> tuple[list, list]:
     data_files = [data / name for name in DATA_FILES]
     tracked = tracked_files()
     warnings = [] if tracked is not None else ["not a git checkout: tracked files were not scanned"]
-    for path in sorted({f for f in (tracked or []) + data_files if f.is_file()}):
+    for path in sorted(set((tracked or []) + data_files)):
+        name = (
+            path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else display(path, data)
+        )
+        if any(term in name.lower() for term in terms):
+            errors.append("a public file path contains a denylisted term")
+            continue
+        if not path.is_file():
+            continue
         pragma_ok = path.suffix == ".py" and path.is_relative_to(ROOT) and data not in path.parents
         for n, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
             if pragma_ok and ALLOW_PRAGMA in line:
@@ -395,9 +412,11 @@ def cmd_build(args: argparse.Namespace) -> int:
 
 def cmd_validate(args: argparse.Namespace) -> int:
     errors, warnings = [], []
+    if not args.data.is_dir():
+        return report(["--data must point to an existing directory"], [], "validate")
     if args.denylist is None:
         warnings.append("GARMENTBIND_DENYLIST is not set: the private denylist was not checked")
-    if (args.data / "products.jsonl").is_file() or (args.data / "images").exists():
+    if args.load or (args.data / "products.jsonl").exists() or (args.data / "images").exists():
         products = read_jsonl(args.data / "products.jsonl")
         errors += check_products(products)
         summary = f"{len(products)} products, {len(products) * len(VIEWS)} images"
@@ -415,25 +434,33 @@ def cmd_validate(args: argparse.Namespace) -> int:
     return report(errors + found, warnings + warned, summary)
 
 
-def square_png(src: Path, dst: Path, size: int = 1024) -> None:
+def square_png(src: Path | io.BytesIO, dst: Path, size: int = 1024) -> None:
     with Image.open(src) as im:
         im = ImageOps.exif_transpose(im).convert("RGBA")
-        side = max(im.size)
-        canvas = Image.new("RGB", (side, side), "white")
-        canvas.paste(im, ((side - im.width) // 2, (side - im.height) // 2), mask=im)
-    if side != size:
-        canvas = canvas.resize((size, size), Image.Resampling.LANCZOS)
+        scale = size / max(im.size)
+        dimensions = (max(1, round(im.width * scale)), max(1, round(im.height * scale)))
+        if im.size != dimensions:
+            im = im.resize(dimensions, Image.Resampling.LANCZOS)
+        canvas = Image.new("RGB", (size, size), "white")
+        canvas.paste(im, ((size - im.width) // 2, (size - im.height) // 2), mask=im)
     canvas.save(dst, "PNG")
 
 
-def place(src: Path, dst_stem: Path, square: bool) -> Path:
+def place(images: Path, row: dict, dst_stem: Path, square: bool) -> Path:
+    src = images / row["file_name"]
+    blob = src.read_bytes()
+    if hashlib.sha256(blob).hexdigest() != row["sha256"]:
+        raise DataError(f"{row['file_name']}: image changed during export")
     dst_stem.parent.mkdir(parents=True, exist_ok=True)
     if square:
         dst = dst_stem.with_suffix(".png")
-        square_png(src, dst)
+        try:
+            square_png(io.BytesIO(blob), dst)
+        except (SyntaxError, ValueError, TypeError) as exc:
+            raise DataError(f"{row['file_name']}: invalid image metadata") from exc
     else:
         dst = dst_stem.with_suffix(src.suffix)
-        shutil.copyfile(src, dst)
+        dst.write_bytes(blob)
     return dst
 
 
@@ -445,17 +472,17 @@ def write_export(args: argparse.Namespace, rows: list[dict], out: Path) -> int:
     images = args.data / "images"
     trigger = args.trigger.strip()
     pairs = []
-    fronts = {r["product_id"]: images / r["file_name"] for r in rows if r["view"] == "front"}
+    fronts = {r["product_id"]: r for r in rows if r["view"] == "front"}
     for row in rows:
         stem = f"{row['product_id']}_{row['view']}"
         if args.kind == "t2i":
-            place(images / row["file_name"], out / stem, args.square_png)
+            place(images, row, out / stem, args.square_png)
             text = with_trigger(trigger, row[TEXT_FIELDS[args.lang]], args.lang)
             (out / f"{stem}.txt").write_text(text + "\n", encoding="utf-8")
         elif row["derived_from"]:
             front = fronts[row["product_id"]]
-            target = place(images / row["file_name"], out / "target" / stem, args.square_png)
-            control = place(front, out / "control" / stem, args.square_png)
+            target = place(images, row, out / "target" / stem, args.square_png)
+            control = place(images, front, out / "control" / stem, args.square_png)
             text = with_trigger(trigger, row["edit_prompt"], "en")
             target.with_suffix(".txt").write_text(text + "\n", encoding="utf-8")
             pairs.append(

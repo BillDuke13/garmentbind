@@ -51,6 +51,15 @@ def check_load(data: Path, products: list[dict], rows: list[dict]) -> list[str]:
                         return [f"load_dataset images: {row['file_name']} differs in {key}"]
                 with feature.decode_example(ref) as image:
                     image.load()
-    except (DatasetsError, YAMLError, OSError, ValueError, KeyError, TypeError, SyntaxError) as exc:
+    except (
+        DatasetsError,
+        YAMLError,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        SyntaxError,
+        RuntimeError,
+    ) as exc:
         return [f"load_dataset failed: {type(exc).__name__}"]
     return []
