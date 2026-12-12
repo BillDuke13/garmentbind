@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -95,9 +96,16 @@ def unique_object(pairs: list[tuple[str, object]]) -> dict:
     return values
 
 
+def read_regular_text(path: Path, encoding: str) -> str:
+    """Follow file links, but never wait for input from a special file."""
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise OSError("expected a regular file")
+    return path.read_text(encoding=encoding)
+
+
 def read_jsonl(path: Path) -> list[dict]:
     try:
-        text = path.read_text(encoding="utf-8")
+        text = read_regular_text(path, "utf-8")
     except FileNotFoundError as exc:
         raise DataError(f"{path.name} is missing") from exc
     except (OSError, UnicodeError) as exc:
@@ -357,7 +365,7 @@ def check_privacy(data: Path, denylist: str | None) -> tuple[list, list]:
     terms = []
     errors = []
     if denylist is not None:
-        lines = Path(denylist).read_text(encoding="utf-8-sig").splitlines()
+        lines = read_regular_text(Path(denylist), "utf-8-sig").splitlines()
         terms = [t.strip().lower() for t in lines if t.strip() and not t.strip().startswith("#")]
         if not terms:
             errors.append("the configured denylist has no active terms")

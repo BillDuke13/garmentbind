@@ -1,5 +1,6 @@
 """Check the privacy gate with an isolated repository and a dataset card."""
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -99,3 +100,36 @@ def test_unlisted_file_diagnostics_hide_denylisted_terms(
 
 def test_local_folder_name_is_not_a_public_path(card: Path) -> None:
     assert validate(card.rename(card.with_name("ExampleShop-local"))) == 0
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Requires POSIX FIFOs")
+def test_special_files_are_rejected_before_open(
+    card: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fifo = card.parent / "pipe"
+    os.mkfifo(fifo)
+    link = card / "products.jsonl"
+    link.symlink_to(fifo)
+    read = Path.read_text
+
+    def guarded_read(path, *args, **kwargs):
+        if path in (fifo, link):
+            pytest.fail("attempted to read a pipe")
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", guarded_read)
+    for path in (fifo, link):
+        with pytest.raises(gb.DataError, match="regular file"):
+            gb.read_jsonl(path)
+    assert validate(card) == 1
+    link.unlink()
+    monkeypatch.setenv("GARMENTBIND_DENYLIST", str(fifo))
+    assert validate(card) == 1
+
+
+def test_jsonl_accepts_links_to_regular_files(tmp_path: Path) -> None:
+    source = tmp_path / "record"
+    source.write_text('{"value": 7}\n', encoding="utf-8")
+    link = tmp_path / "products.jsonl"
+    link.symlink_to(source)
+    assert gb.read_jsonl(link) == [{"value": 7}]
